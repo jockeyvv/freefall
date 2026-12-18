@@ -6,7 +6,7 @@
   </picture>
 </h1>
 
-## Windows 11 edition · 0.3.8
+## Windows 11 edition · 0.3.9
 
 This repository builds on the MIT-licensed [Freefall project](https://github.com/walidboulanouar/freefall) with a native Windows 11 desktop client, keyboard and mouse control, configurable vision providers, task-scoped automatic authorization, private app capture, and an encrypted credential cache.
 

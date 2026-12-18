@@ -2,7 +2,7 @@
 
 基于 [Freefall](https://github.com/walidboulanouar/freefall) 的 MIT 开源项目，使用 Rust 操作 Windows 桌面，使用 Python Brain 和视觉模型规划任务。
 
-当前 Windows 版本为 **0.3.8**。
+当前 Windows 版本为 **0.3.9**。
 
 ## 功能
 
