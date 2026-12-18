@@ -2,7 +2,7 @@
 
 基于 [Freefall](https://github.com/walidboulanouar/freefall) 的 MIT 开源项目，使用 Rust 操作 Windows 桌面，使用 Python Brain 和视觉模型规划任务。
 
-当前 Windows 版本为 **0.3.9**。
+当前 Windows 版本为 **0.3.11**。
 
 ## 功能
 
@@ -10,6 +10,7 @@
 - 一次授权全自动执行，也可选择逐项风险确认。
 - 支持 OpenAI 及其他视觉模型服务和本机兼容端点，API 密钥可通过 Windows DPAPI 加密保存。
 - 支持指定应用的屏幕共享范围、执行日志、中文输入及回读核验、暂停恢复和紧急停止。
+- 会话历史使用 Windows 当前用户加密保存，支持连续对话和 Agent 操作状态提示。
 
 ## 快速开始
 
