@@ -15,6 +15,8 @@
 use freefall_client_core::lines::Button;
 use freefall_client_core::plan::{Held, PlannedEvent};
 
+use crate::uia::control;
+
 pub const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
 pub const KEYEVENTF_KEYUP: u32 = 0x0002;
 pub const KEYEVENTF_UNICODE: u32 = 0x0004;
@@ -218,10 +220,8 @@ pub fn pace_typing(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>) {
     (out, gap)
 }
 
-/// What drive mode checks before each typed character after the first
-/// (#939 review): a 2,000-character line types for seconds, and Esc twice,
-/// a takeover, held modifiers and the window in front are otherwise only
-/// looked at between commands. Any change stops the line.
+/// 逐批验证驱动输入的用户接管状态和前台窗口。长文本逐字符发送，
+/// 首个字符之前就绑定预期窗口，避免控件切换后剩余文本写入其他窗口。
 pub struct TypingWatch<'a> {
     /// A count of user input the hooks saw (key or button down, scroll);
     /// any change since the line began stops it, and so does `u64::MAX`,
@@ -234,7 +234,7 @@ pub struct TypingWatch<'a> {
     /// Private mode: whether that window is the bound app's (always true otherwise).
     pub on_target: &'a dyn Fn(isize) -> bool,
     input_at_start: u64,
-    window: Option<isize>,
+    window: isize,
 }
 
 impl<'a> TypingWatch<'a> {
@@ -251,14 +251,25 @@ impl<'a> TypingWatch<'a> {
             front,
             on_target,
             input_at_start: user_input(),
-            window: None,
+            window: front(),
         }
     }
 
-    /// Ok while typing may go on. The window in front is taken at the first
-    /// check, after the line's first character, so a click earlier in the
-    /// same batch may still bring a window forward.
+    /// 检查真实输入计数、修饰键和键盘操作的前台目标。
     pub fn check(&mut self, held: &Held) -> Result<(), String> {
+        self.check_user(held)?;
+        let now = (self.front)();
+        if !(self.on_target)(now) {
+            return Err("off_target_window: the target app is no longer in front".into());
+        }
+        if self.window != now || now == 0 {
+            return Err("off_target_window: another window came to the front while typing".into());
+        }
+        Ok(())
+    }
+
+    /// 点击本身可能切换前台窗口。鼠标批次只复核用户输入和修饰键，目标坐标另行校验。
+    pub fn check_user(&self, held: &Held) -> Result<(), String> {
         let input = (self.user_input)();
         if input == u64::MAX {
             return Err("interrupted: the input hooks are lost".into());
@@ -266,19 +277,172 @@ impl<'a> TypingWatch<'a> {
         if input != self.input_at_start {
             return Err("interrupted: user input while typing".into());
         }
-        (self.modifiers)(held)?;
-        let now = (self.front)();
-        if !(self.on_target)(now) {
-            return Err("off_target_window: the target app is no longer in front".into());
+        (self.modifiers)(held)
+    }
+}
+
+/// 沿用上游 #1072 的 UIA 读回容量边界。超过范围时跳过读回，避免将截断误判为写入失败。
+pub const MAX_READBACK_CHARS: usize = 65_536;
+/// 上游 #1072 采用的输入回读等待时间与轮询节拍。
+pub const READBACK_WAIT_MS: u64 = 300;
+pub const READBACK_STEP_MS: u64 = 25;
+
+/// 被 UI Automation 识别为非密码控件的文本输入前快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldSnapshot {
+    pub text: String,
+    /// TextPattern 返回的单一选区文本。空字符串表示只显示光标，None 表示没有取得选区信息。
+    pub selection: Option<String>,
+}
+
+/// 可稳定读取文本的编辑框、可编辑组合框和文档控件，例如 Windows 11 记事本。
+pub fn reads_back_control(control_type: i32) -> bool {
+    matches!(control_type, control::EDIT | control::COMBO_BOX | control::DOCUMENT)
+}
+
+/// 从单纯的文本输入批次提取预期文本。已持键、鼠标动作或控制字符可能改变焦点或提交表单，
+/// 这时不按当前控件的字面插入结果验证。
+pub fn readback_target(events: &[PlannedEvent], held: &Held) -> Option<String> {
+    if !held.is_empty() {
+        return None;
+    }
+    let mut expected = String::new();
+    for e in events {
+        match e {
+            PlannedEvent::Unicode { text } => expected.push_str(text),
+            PlannedEvent::Sleep { .. } => {}
+            _ => return None,
         }
-        match self.window {
-            None => self.window = Some(now),
-            Some(w) if w != now => {
-                return Err("off_target_window: another window came to the front while typing".into());
+    }
+    if expected.is_empty() || expected.chars().any(char::is_control) || expected.chars().count() > MAX_READBACK_CHARS {
+        return None;
+    }
+    Some(expected)
+}
+
+fn normalize_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn common_prefix_bytes(a: &str, b: &str) -> usize {
+    let mut n = 0;
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca != cb {
+            break;
+        }
+        n += ca.len_utf8();
+    }
+    n
+}
+
+fn common_suffix_bytes(a: &str, b: &str) -> usize {
+    let mut n = 0;
+    for (ca, cb) in a.chars().rev().zip(b.chars().rev()) {
+        if ca != cb {
+            break;
+        }
+        n += ca.len_utf8();
+    }
+    n
+}
+
+/// 判断输入后文本是否等于输入前文本插入预期内容或替换原有选区的结果。
+/// 该比较可捕获 Windows 已接受输入记录，但应用丢失或重复字符的情况。
+pub fn typed_text_arrived(before: &FieldSnapshot, after: &str, expected: &str) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    let before_text = normalize_newlines(&before.text);
+    let after_text = normalize_newlines(after);
+    let p = common_prefix_bytes(&before_text, &after_text);
+    let s = common_suffix_bytes(&before_text, &after_text);
+
+    let (deleted, required_sel) = match before.selection.as_deref() {
+        Some(raw_sel) => {
+            let sel = normalize_newlines(raw_sel);
+            if sel.len() > before_text.len() || after_text.len() + sel.len() != before_text.len() + expected.len() {
+                return false;
             }
-            Some(_) => {}
+            (sel.len(), Some(sel))
         }
-        Ok(())
+        None => {
+            // ValuePattern 没有选区信息，只能证明文本发生一次连续插入或替换。
+            if after_text == before_text
+                || after_text.len() < expected.len()
+                || after_text.len() > before_text.len() + expected.len()
+            {
+                return false;
+            }
+            (before_text.len() + expected.len() - after_text.len(), None)
+        }
+    };
+
+    let min_i = before_text.len().saturating_sub(deleted + s);
+    let max_i = p.min(before_text.len().saturating_sub(deleted));
+    if min_i > max_i {
+        return false;
+    }
+    let mut lo = min_i;
+    while lo <= max_i && !after_text.is_char_boundary(lo) {
+        lo += 1;
+    }
+    let mut hi = max_i;
+    while hi >= lo && !after_text.is_char_boundary(hi) {
+        if hi == 0 {
+            return false;
+        }
+        hi -= 1;
+    }
+    if lo > hi {
+        return false;
+    }
+
+    let mut pos = lo;
+    while pos <= hi {
+        let Some(rel) = after_text[pos..].find(expected) else {
+            return false;
+        };
+        let i = pos + rel;
+        if i > hi {
+            return false;
+        }
+        let ok = match required_sel.as_deref() {
+            Some("") => true,
+            Some(sel) => before_text.get(i..i + sel.len()) == Some(sel),
+            None => before_text.is_char_boundary(i + deleted),
+        };
+        if ok {
+            return true;
+        }
+        let step = after_text[i..].chars().next().map_or(1, char::len_utf8);
+        pos = i + step;
+    }
+    false
+}
+
+/// 等待 UI Automation 返回预期文本。只有读回并匹配时才返回 true。
+/// 失焦、变为密码框或接管时返回 false，调用方仍可通过新画面验证。
+/// 超时仍可读取但文本不匹配时返回错误，错误消息不携带文本。
+pub fn verify_typed(
+    before: &FieldSnapshot,
+    expected: &str,
+    read_after: &mut dyn FnMut() -> Option<String>,
+    sleep: &mut dyn FnMut(u64),
+) -> Result<bool, String> {
+    let mut waited = 0u64;
+    loop {
+        let Some(after) = read_after() else {
+            return Ok(false);
+        };
+        if typed_text_arrived(before, &after, expected) {
+            return Ok(true);
+        }
+        if waited >= READBACK_WAIT_MS {
+            return Err("input: typed text did not arrive in the focused field".into());
+        }
+        let step = READBACK_STEP_MS.min(READBACK_WAIT_MS - waited);
+        sleep(step);
+        waited += step;
     }
 }
 
@@ -361,44 +525,59 @@ pub fn require_on_target(
     Ok(())
 }
 
-/// Drive mode, pure. Plans every event's records first (an unknown key
-/// refuses the whole batch before anything is sent), then sends them in
-/// SendInput batches split at sleeps. `send` returns how many records
-/// Windows accepted. `held` follows each event whose records all went out.
-/// When Windows cuts a batch short (UIPI, a secure desktop), it lets go of
-/// everything the agent holds, including a key left down in the middle of
-/// an event (a Unicode character), and returns an error. Typed text goes one
-/// character per call (`pace_typing`, public #939). Each pause between typed
-/// characters goes through `pause`, which sleeps and then checks that typing
-/// may go on (`TypingWatch`); when it says no, everything held is let go and
-/// the error is returned, so a stop lands within one pause.
-pub fn drive(
+/// 执行层可以终止输入的两个边界，包括派发前和等待期间。
+pub enum DriveBoundary<'a> {
+    /// 重新核验即将交给 SendInput 的实际输入序列。
+    Batch(&'a [PlannedEvent]),
+    /// 暂停后继续前应能响应接管和急停。第二个字段标记文字输入间隙。
+    Wait(u64, bool),
+}
+
+/// 先完整生成并校验记录，再将文字、拖拽或预定等待拆为可中断的输入批次。
+/// 每发送一批后，根据 Windows 实际接受的记录数更新持键状态。
+/// 安全检查或单次 SendInput 失败时，清理已按下的按键和按钮后立即结束。
+pub fn drive_guarded(
     events: &[PlannedEvent],
     screen: VirtualScreen,
     layout: &dyn Fn(char) -> Option<i16>,
     held: &mut Held,
     send: &mut dyn FnMut(&[Record]) -> usize,
-    sleep: &mut dyn FnMut(u64),
-    pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
+    guard: &mut dyn FnMut(DriveBoundary<'_>, &Held) -> Result<(), String>,
 ) -> Result<(), String> {
-    let (paced, gaps) = pace_typing(events);
+    let (mut paced, mut gaps) = pace_typing(events);
+    if let [
+        PlannedEvent::MouseMove { .. },
+        PlannedEvent::MouseDown { button: down },
+        PlannedEvent::MouseMove { .. },
+        PlannedEvent::MouseUp { button: up },
+    ] = paced.as_slice()
+        && down == up
+    {
+        // 保持点击和快捷键的原有原子批次。拖拽分阶段发送，让应用收到移动，并在放下前允许取消。
+        for at in [2, 4] {
+            paced.insert(at, PlannedEvent::Sleep { ms: TYPE_GAP_MS });
+            gaps.insert(at, false);
+        }
+    }
     let events = &paced[..];
     let per_event: Vec<Vec<Record>> = events
         .iter()
         .map(|e| records_with(std::slice::from_ref(e), screen, layout))
         .collect::<Result<_, _>>()?;
+    let release_after_guard = |held: &mut Held, send: &mut dyn FnMut(&[Record]) -> usize, reason: String| {
+        let release = let_go_records(held, screen, layout);
+        held.clear();
+        if !release.is_empty() && send(&release) < release.len() {
+            // 例如切入安全桌面时 Windows 也可能拦截回退及释放记录，保留明确的失败结果。
+            return format!("input_release_failed: {reason}; Windows rejected part of the input release");
+        }
+        reason
+    };
     let mut i = 0;
     while i < events.len() {
         if let PlannedEvent::Sleep { ms } = events[i] {
-            if !gaps[i] {
-                sleep(ms);
-            } else if let Err(e) = pause(ms, held) {
-                let release = release_records(held, screen, layout);
-                held.clear();
-                if !release.is_empty() {
-                    send(&release);
-                }
-                return Err(e);
+            if let Err(e) = guard(DriveBoundary::Wait(ms, gaps[i]), held) {
+                return Err(release_after_guard(held, send, e));
             }
             i += 1;
             continue;
@@ -406,6 +585,9 @@ pub fn drive(
         let end = (i..events.len())
             .find(|&k| matches!(events[k], PlannedEvent::Sleep { .. }))
             .unwrap_or(events.len());
+        if let Err(e) = guard(DriveBoundary::Batch(&events[i..end]), held) {
+            return Err(release_after_guard(held, send, e));
+        }
         let batch: Vec<Record> = per_event[i..end].iter().flatten().cloned().collect();
         let sent = if batch.is_empty() {
             0
@@ -428,8 +610,8 @@ pub fn drive(
             let mut release = dangling;
             release.extend(release_records(held, screen, layout));
             held.clear();
-            if !release.is_empty() {
-                send(&release);
+            if !release.is_empty() && send(&release) < release.len() {
+                return Err("input_release_failed: SendInput rejected part of the input release".into());
             }
             return Err("input: SendInput was blocked part way (UIPI or a secure desktop); held keys released".into());
         }
@@ -636,6 +818,98 @@ pub fn records_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 保留原有测试的睡眠与逐字检查观测点，生产路径额外检查实际派发边界。
+    fn drive(
+        events: &[PlannedEvent],
+        screen: VirtualScreen,
+        layout: &dyn Fn(char) -> Option<i16>,
+        held: &mut Held,
+        send: &mut dyn FnMut(&[Record]) -> usize,
+        sleep: &mut dyn FnMut(u64),
+        pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
+    ) -> Result<(), String> {
+        drive_guarded(events, screen, layout, held, send, &mut |boundary, held| {
+            match boundary {
+                DriveBoundary::Wait(ms, true) => pause(ms, held)?,
+                DriveBoundary::Wait(ms, false) => sleep(ms),
+                DriveBoundary::Batch(_) => {}
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn planned_drag_has_a_stop_boundary_before_dropping_at_the_destination() {
+        let source = PlannedEvent::MouseMove { x: 15.0, y: 15.0 };
+        let destination = PlannedEvent::MouseMove { x: 55.0, y: 55.0 };
+        let events = [
+            source.clone(),
+            PlannedEvent::MouseDown { button: Button::Left },
+            destination,
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        let mut held = Held::default();
+        let mut posted = Vec::new();
+        let mut waits = 0;
+        let outcome = drive_guarded(
+            &events,
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |records| {
+                posted.push(records.to_vec());
+                records.len()
+            },
+            &mut |boundary, _| {
+                if matches!(boundary, DriveBoundary::Wait(_, _)) {
+                    waits += 1;
+                    if waits == 2 {
+                        return Err("interrupted: user stopped before drop".into());
+                    }
+                }
+                Ok(())
+            },
+        );
+        assert!(outcome.unwrap_err().contains("before drop"));
+        assert_eq!(posted.len(), 3, "先按住、再移动、最后取消并回到拖拽起点");
+        assert_eq!(
+            posted[2],
+            records(&[source, PlannedEvent::MouseUp { button: Button::Left }], SCREEN).unwrap()
+        );
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn cancellation_during_drag_releases_the_button_before_next_batch() {
+        let events = [
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::Sleep { ms: 20 },
+            PlannedEvent::MouseMove { x: 50.0, y: 50.0 },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        let mut held = Held::default();
+        let mut sent = Vec::new();
+        let result = drive_guarded(
+            &events,
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |records| {
+                sent.extend(records.iter().cloned());
+                records.len()
+            },
+            &mut |boundary, _| match boundary {
+                DriveBoundary::Wait(_, _) => Err("interrupted: pause requested".into()),
+                DriveBoundary::Batch(_) => Ok(()),
+            },
+        );
+        assert!(result.unwrap_err().contains("pause requested"));
+        assert!(held.is_empty());
+        assert_eq!(sent.len(), 2);
+        assert!(matches!(sent[0], Record::Mouse { flags: 0x0002, .. }));
+        assert!(matches!(sent[1], Record::Mouse { flags: 0x0004, .. }));
+    }
 
     #[test]
     fn named_letters_function_and_layout_keys() {
@@ -1204,6 +1478,17 @@ mod tests {
     }
 
     #[test]
+    fn typing_watch_binds_the_window_before_the_first_character() {
+        let front = std::cell::Cell::new(100isize);
+        let read_front = || front.get();
+        let mut watch = TypingWatch::new(&|| 7, &|_| Ok(()), &read_front, &|_| true);
+
+        // 两个窗口属于同一应用时，进程级校验也无法阻止键入错位。
+        front.set(101);
+        assert!(watch.check(&Held::default()).unwrap_err().contains("another window"));
+    }
+
+    #[test]
     fn a_target_change_mid_line_stops_typing_in_drive() {
         use std::cell::Cell;
         let front = Cell::new(1isize);
@@ -1366,6 +1651,33 @@ mod tests {
     }
 
     #[test]
+    fn a_guard_or_partial_batch_reports_windows_rejecting_the_release() {
+        let key = PlannedEvent::KeyDown { key: "control".into() };
+        let mut held = Held::default();
+        held.apply(&key);
+        let refused = drive_guarded(
+            std::slice::from_ref(&key),
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |_| 0,
+            &mut |_, _| Err("interrupted".into()),
+        );
+        assert!(refused.unwrap_err().starts_with("input_release_failed:"));
+
+        let mut first = true;
+        let partial = drive_guarded(
+            &[key, PlannedEvent::KeyDown { key: "shift".into() }],
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |_| usize::from(std::mem::take(&mut first)),
+            &mut |_, _| Ok(()),
+        );
+        assert!(partial.unwrap_err().starts_with("input_release_failed:"));
+    }
+
+    #[test]
     fn private_mode_drive_stays_on_the_target() {
         let on = |x: f64, _y: f64| x < 500.0; // the target's window covers x < 500
         let click = |x| {
@@ -1446,5 +1758,277 @@ mod tests {
                 unit(b'c', KEYEVENTF_KEYUP),
             ]
         );
+    }
+
+    #[test]
+    fn readback_target_selects_plain_typing_batches_only() {
+        let empty = Held::default();
+        assert_eq!(
+            readback_target(
+                &[PlannedEvent::Unicode {
+                    text: "hello 1234".into()
+                }],
+                &empty
+            )
+            .as_deref(),
+            Some("hello 1234")
+        );
+        assert_eq!(
+            readback_target(
+                &[
+                    PlannedEvent::Unicode { text: "ab".into() },
+                    PlannedEvent::Sleep { ms: 10 },
+                    PlannedEvent::Unicode { text: "cd".into() },
+                ],
+                &empty
+            )
+            .as_deref(),
+            Some("abcd")
+        );
+        // 空内容、非文本操作、混合点击、控制字符和持键均不会进入读回。
+        assert_eq!(readback_target(&[], &empty), None);
+        assert_eq!(
+            readback_target(&[PlannedEvent::Unicode { text: "".into() }], &empty),
+            None
+        );
+        assert_eq!(
+            readback_target(&[PlannedEvent::KeyDown { key: "a".into() }], &empty),
+            None
+        );
+        assert_eq!(
+            readback_target(
+                &[
+                    PlannedEvent::MouseMove { x: 1.0, y: 2.0 },
+                    PlannedEvent::Unicode { text: "hi".into() },
+                ],
+                &empty
+            ),
+            None
+        );
+        for ctrl in ["hi\n", "a\r\nb", "a\tb", "x\x08"] {
+            assert_eq!(
+                readback_target(&[PlannedEvent::Unicode { text: ctrl.into() }], &empty),
+                None,
+                "control characters can submit or shift focus: {ctrl:?}"
+            );
+        }
+        let mut holding = Held::default();
+        holding.apply(&PlannedEvent::KeyDown { key: "control".into() });
+        assert_eq!(
+            readback_target(&[PlannedEvent::Unicode { text: "hi".into() }], &holding),
+            None
+        );
+        assert_eq!(
+            readback_target(
+                &[PlannedEvent::Unicode {
+                    text: "a".repeat(MAX_READBACK_CHARS + 1),
+                }],
+                &empty
+            ),
+            None
+        );
+        assert!(reads_back_control(control::EDIT));
+        assert!(reads_back_control(control::COMBO_BOX));
+        assert!(reads_back_control(control::DOCUMENT));
+        assert!(!reads_back_control(control::BUTTON));
+        assert!(!reads_back_control(control::WINDOW));
+    }
+
+    #[test]
+    fn typed_text_arrived_matches_inserts_replacements_and_catches_corruption() {
+        let snap = |text: &str, sel: Option<&str>| FieldSnapshot {
+            text: text.into(),
+            selection: sel.map(str::to_string),
+        };
+        // 覆盖空文本、末尾追加、中间插入、重叠前后缀、中日韩字符及表情。
+        assert!(typed_text_arrived(&snap("", Some("")), "hello 1234", "hello 1234"));
+        assert!(typed_text_arrived(&snap("X", Some("")), "Xhello 1234", "hello 1234"));
+        assert!(typed_text_arrived(&snap("abcdef", Some("")), "abcXYZdef", "XYZ"));
+        assert!(typed_text_arrived(&snap("ab", Some("")), "abab", "ba"));
+        assert!(typed_text_arrived(&snap("你好", Some("")), "你😀好", "😀"));
+        // RichEdit 多行文本可能使用不同的换行表示和结尾段落标记。
+        assert!(typed_text_arrived(&snap("\r", Some("")), "abc\r", "abc"));
+        assert!(typed_text_arrived(
+            &snap("line1\r\nline2", Some("")),
+            "line1\nline2abc",
+            "abc"
+        ));
+        // 选区替换包括全选后用原内容覆盖的情形。
+        assert!(typed_text_arrived(&snap("abcdef", Some("cd")), "abXYZef", "XYZ"));
+        assert!(typed_text_arrived(&snap("old stuff", Some("old stuff")), "new", "new"));
+        assert!(typed_text_arrived(&snap("hello", Some("hello")), "hello", "hello"));
+        assert!(typed_text_arrived(&snap("ababa", Some("ab")), "abababa", "abab"));
+        // 文本框已有相同内容时，仅存在旧内容也不能视为此次写入成功。
+        assert!(!typed_text_arrived(&snap("hello", Some("")), "hello", "hello"));
+        assert!(!typed_text_arrived(
+            &snap("hello world", Some("")),
+            "hello world",
+            "hello"
+        ));
+        // 上游 #939 的实际故障包括重复、缺字和截断，均须判为失败。
+        assert!(!typed_text_arrived(&snap("", Some("")), "hello 4444", "hello 1234"));
+        assert!(!typed_text_arrived(&snap("X", Some("")), "Xhello 4444", "hello 1234"));
+        assert!(!typed_text_arrived(&snap("hello", Some("")), "helloaab", "ab"));
+        let expected_2000 = "0, 1, 2, 3, 4, 5, 6, 7, 8, 9, ".repeat(67);
+        let dropped_1993 = format!("{}{}", &expected_2000[..207], &expected_2000[214..]);
+        assert!(!typed_text_arrived(&snap("", Some("")), &dropped_1993, &expected_2000));
+        // 无选区信息时支持精确的插入和替换，仍需发现未变化或内容损坏。
+        assert!(typed_text_arrived(&snap("", None), "hello", "hello"));
+        assert!(typed_text_arrived(&snap("abcdef", None), "abXYZef", "XYZ"));
+        assert!(typed_text_arrived(&snap("old stuff", None), "XYZ", "XYZ"));
+        assert!(!typed_text_arrived(&snap("hello", None), "hello", "hello"));
+        assert!(!typed_text_arrived(&snap("hello world", None), "hello world", "hello"));
+        assert!(!typed_text_arrived(&snap("X", None), "Xhello 4444", "hello 1234"));
+        assert!(!typed_text_arrived(&snap("hello", None), "helloaab", "ab"));
+    }
+
+    #[test]
+    fn verify_typed_polls_until_settled_reports_missing_and_skips_unreadable() {
+        let before = FieldSnapshot {
+            text: "hi ".into(),
+            selection: Some("".into()),
+        };
+        // 文本已到达时无需等待。
+        let mut sleeps = Vec::new();
+        assert!(
+            verify_typed(&before, "there", &mut || Some("hi there".into()), &mut |ms| sleeps
+                .push(ms))
+            .is_ok()
+        );
+        assert!(sleeps.is_empty());
+
+        // 应用第三次读回才完成，等待两次后成功。
+        let mut reads = vec![Some("hi th".into()), Some("hi ther".into()), Some("hi there".into())].into_iter();
+        let mut sleeps = Vec::new();
+        assert!(
+            verify_typed(&before, "there", &mut || reads.next().flatten(), &mut |ms| {
+                sleeps.push(ms)
+            })
+            .is_ok()
+        );
+        assert_eq!(sleeps, vec![READBACK_STEP_MS, READBACK_STEP_MS]);
+
+        // 超时应报告未写入，报错不得泄露原有或预期文本。
+        let mut sleeps = Vec::new();
+        let err = verify_typed(&before, "secret-token", &mut || Some("hi sec".into()), &mut |ms| {
+            sleeps.push(ms)
+        })
+        .unwrap_err();
+        assert_eq!(sleeps.iter().sum::<u64>(), READBACK_WAIT_MS);
+        assert!(err.contains("did not arrive"), "{err}");
+        assert!(
+            !err.contains("secret-token") && !err.contains("hi "),
+            "never leak text: {err}"
+        );
+
+        // 控件消失、失焦或无法读取时跳过文本比对，由后续界面感知继续核验。
+        let mut sleeps = Vec::new();
+        assert!(verify_typed(&before, "there", &mut || None, &mut |ms| sleeps.push(ms)).is_ok());
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn verify_typed_and_readback_handle_multibyte_boundaries() {
+        // 选区后的字符可能占用 2、3 或 4 个 UTF-8 字节，首次读回延迟时不得从字符中间切片。
+        for tail in ["é", "中", "😀"] {
+            let unchanged = format!("a{tail}");
+            let updated = format!("x{tail}");
+            let before = FieldSnapshot {
+                text: unchanged.clone(),
+                selection: Some("a".into()),
+            };
+            let mut reads = vec![Some(unchanged.clone()), Some(updated)].into_iter();
+            let mut sleeps = Vec::new();
+            assert!(
+                verify_typed(&before, "x", &mut || reads.next().flatten(), &mut |ms| sleeps.push(ms)).is_ok(),
+                "delayed read with trailing {tail:?} should settle on second poll"
+            );
+            assert_eq!(sleeps, vec![READBACK_STEP_MS]);
+
+            // 长时间保持旧值时应正常报告写入失败。
+            let mut sleeps = Vec::new();
+            let err =
+                verify_typed(&before, "x", &mut || Some(unchanged.clone()), &mut |ms| sleeps.push(ms)).unwrap_err();
+            assert_eq!(sleeps.iter().sum::<u64>(), READBACK_WAIT_MS);
+            assert!(err.contains("did not arrive"), "{err}");
+            assert!(!err.contains(&unchanged), "never leak field text: {err}");
+        }
+
+        // 多字节选区被相同字节长度的 ASCII 覆盖并紧邻多字节字符。
+        let before = FieldSnapshot {
+            text: "é中".into(),
+            selection: Some("é".into()),
+        };
+        let mut reads = vec![Some("é中".into()), Some("xy中".into())].into_iter();
+        let mut sleeps = Vec::new();
+        assert!(verify_typed(&before, "xy", &mut || reads.next().flatten(), &mut |ms| sleeps.push(ms)).is_ok());
+        assert_eq!(sleeps, vec![READBACK_STEP_MS]);
+
+        // 选区合法边界之后出现的旧内容不得作为本次插入证据。
+        let before_with_tail = FieldSnapshot {
+            text: "aéx".into(),
+            selection: Some("a".into()),
+        };
+        assert!(!typed_text_arrived(&before_with_tail, "yéx", "x"));
+        assert!(!typed_text_arrived(&before_with_tail, "aéx", "x"));
+        assert!(typed_text_arrived(&before_with_tail, "xéx", "x"));
+
+        // 仅支持 ValuePattern 的控件同样可能在候选偏移附近出现多字节字符。
+        let unknown_sel = FieldSnapshot {
+            text: "abé".into(),
+            selection: None,
+        };
+        assert!(!typed_text_arrived(&unknown_sel, "aé", "x"));
+
+        // 用独立的直接替换算法校验 ASCII 与 2、3、4 字节 UTF-8 字符的组合。
+        let oracle = |before: &FieldSnapshot, after: &str, expected: &str| -> bool {
+            let b = normalize_newlines(&before.text);
+            let a = normalize_newlines(after);
+            let bounds: Vec<usize> = b
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(b.len()))
+                .collect();
+            match before.selection.as_deref() {
+                Some(raw_sel) => {
+                    let sel = normalize_newlines(raw_sel);
+                    bounds.iter().any(|&i| {
+                        b.get(i..i + sel.len()) == Some(sel.as_str())
+                            && format!("{}{expected}{}", &b[..i], &b[i + sel.len()..]) == a
+                    })
+                }
+                None => {
+                    a != b
+                        && bounds.iter().any(|&i| {
+                            bounds
+                                .iter()
+                                .filter(|&&j| j >= i)
+                                .any(|&j| format!("{}{expected}{}", &b[..i], &b[j..]) == a)
+                        })
+                }
+            }
+        };
+        let texts = [
+            "", "a", "x", "aé", "xé", "yé", "a中", "a😀", "é中", "xy中", "aéx", "abé",
+        ];
+        let sels: &[Option<&str>] = &[None, Some(""), Some("a"), Some("é"), Some("中"), Some("ab")];
+        let expecteds = ["x", "xy", "é", "😀"];
+        for &b in &texts {
+            for &sel in sels {
+                let snap = FieldSnapshot {
+                    text: b.into(),
+                    selection: sel.map(str::to_string),
+                };
+                for &a in &texts {
+                    for &exp in &expecteds {
+                        assert_eq!(
+                            typed_text_arrived(&snap, a, exp),
+                            oracle(&snap, a, exp),
+                            "mismatch for before={b:?} sel={sel:?} after={a:?} expected={exp:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

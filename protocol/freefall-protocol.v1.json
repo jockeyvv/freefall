@@ -276,7 +276,7 @@
     "ConfirmReply": {
       "x-events": ["confirm.reply"], "x-direction": "client-to-brain", "x-swift": "ConfirmReply",
       "type": "object", "required": ["confirm_id", "approved"], "additionalProperties": false,
-      "properties": {"confirm_id": {"type": "string"}, "approved": {"type": "boolean"}},
+      "properties": {"confirm_id": {"type": "string"}, "approved": {"type": "boolean"}, "reason": {"enum": ["stale_target"], "description": "Optional automatic rejection before an approval prompt was shown."}},
       "examples": [{"confirm_id": "0004", "approved": false}]
     },
     "ClientState": {
@@ -382,6 +382,7 @@
         "stt": {"type": ["string", "null"], "description": "speech-to-text spec; the app names its company in the disclosure unless voice_local"},
         "routines": {"type": "boolean", "description": "The brain accepts routines.set from this client."},
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"},
+        "screen_hosts": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Only for clients declaring screen.hosts; values are hostnames of screen-processing endpoints."},
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"freefall owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."}
       },
       "examples": [{"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false}]
@@ -480,6 +481,7 @@
       "properties": {
         "task_id": {"type": ["integer", "string"]},
         "state": {"enum": ["active", "queued", "done", "stopped"]},
+        "outcome": {"enum": [null, "completed", "needs_input", "stopped"], "description": "Only for clients declaring task.outcome."},
         "title": {"type": "string"},
         "notes": {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]},
         "routine": {"$ref": "#/$defs/RoutinePlan", "description": "A candidate for the user to review and explicitly save, only on successful user tasks."},

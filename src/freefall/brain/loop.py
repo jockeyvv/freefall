@@ -199,6 +199,9 @@ class BrainConfig:
     draw_visible: bool = False
     # The Freefall app client runs the lines: it can `open "Name"` (prompt.py).
     app_client: bool = False
+    # Windows 客户端声明支持按系统应用目录启动应用。
+    installed_app_open: bool = False
+    installed_folder_open: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
     # (Spotlight, Start, the app switcher) never reach the system. They are
     # refused here with feedback, and the rest of that turn is skipped: its
@@ -1775,6 +1778,8 @@ class Brain:
             platform=self.cfg.platform,
             language=self.cfg.language,
             app_client=self.cfg.app_client,
+            installed_app_open=self.cfg.installed_app_open,
+            installed_folder_open=self.cfg.installed_folder_open,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
         )
@@ -1793,7 +1798,13 @@ class Brain:
             elements=len(table) if table else 0,
         )
 
-        parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
+        parser = LineParser(
+            width=frame.width,
+            height=frame.height,
+            space=self.space,
+            elements=table if table else None,
+            windows_folder=self.cfg.installed_folder_open,
+        )
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
         watchers: list[asyncio.Task] = []

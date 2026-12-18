@@ -21,9 +21,11 @@ from freefall.brain.prompt import BACKGROUND_HINT, system_prompt
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, recoverable
+from freefall.safety.gate import Verdict
 from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
 from brain_host import as_brain_host
 from test_server import ack, client, send, until
+from test_settle_race import frame as timed_frame
 
 import base64
 from io import BytesIO
@@ -50,6 +52,66 @@ def planner(monkeypatch, turns, seen):
 
 async def refuse(ws, c, error):
     await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=False, error=error)])
+
+
+def test_desktop_task_auto_authorizes_confirmations_only_for_owner_drive_session(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        async with client("drive", platform="windows", drive_consent=True, capabilities=["desktop.task_auto"]) as (
+            _,
+            s,
+        ):
+            gate = s.brain(model=FakeProvider()).gate
+            for line in ('open "Calculator"', "click 10 10", "press alt+f4"):
+                cmd = parse_line(line)
+                assert gate.ordered_verdict(cmd, Verdict("confirm", "risk")).action == "allow"
+            denied = gate.ordered_verdict(parse_line("click 10 10"), Verdict("deny", "blocked"))
+            assert denied.action == "deny"
+            s.capabilities.clear()
+            assert gate.ordered_verdict(parse_line("press alt+f4"), Verdict("confirm", "risk")).action == "confirm"
+            s.capabilities.add("desktop.task_auto")
+            s.owner = False
+            assert gate.ordered_verdict(parse_line("click 10 10"), Verdict("confirm", "risk")).action == "confirm"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ['open "Calculator"', "click 10 10", "press alt+f4"])
+def test_desktop_task_auto_dispatches_confirmable_actions_without_prompt(monkeypatch, action):
+    from freefall.safety.gate import SafetyGate
+
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [[action, 'done "complete"']], seen)
+
+    async def assess(self, cmd, *args, **kwargs):
+        return Verdict("confirm", "fixture risk") if cmd.raw == action else Verdict("allow")
+
+    monkeypatch.setattr(SafetyGate, "assess", assess)
+
+    async def run():
+        async with client("drive", platform="windows", drive_consent=True, capabilities=["desktop.task_auto"]) as (
+            ws,
+            s,
+        ):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.verify_done = False
+            s.cfg.early_done_threshold = None
+            s.cfg.replan_check = False
+            await send(ws, "input.text.append", text="perform the authorized test operation")
+            result = await until(ws, "computer.safety.finished", outcome="allow")
+            assert "authorized for this task" in result["reason"]
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == action
+            await ack(ws, first)
+            await timed_frame(ws, 18, 2.0, "red", captured=1.8)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "complete"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
 
 
 def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkeypatch):
@@ -213,6 +275,21 @@ def test_recoverable_table_and_prompts():
     for platform in ("windows", "linux"):
         assert system_prompt(platform=platform, app_client=True) == system_prompt(platform=platform)
     assert system_prompt(platform="macos", app_client=True, guide=True) == system_prompt(platform="macos", guide=True)
+
+
+def test_windows_installed_app_commands_are_only_advertised_by_capable_clients():
+    # 旧客户端和 Guide 模式继续使用原有提示，支持应用目录的 Windows 客户端才显示打开指令。
+    assert 'open "App Name"' not in system_prompt(platform="windows", app_client=True)
+    prompt = system_prompt(platform="windows", app_client=True, installed_app_open=True)
+    assert 'open "App Name"' in prompt
+    assert 'open "App Name"' not in system_prompt(platform="windows", guide=True, installed_app_open=True)
+    assert 'open "App Name"' not in system_prompt(platform="linux", installed_app_open=True)
+    assert "open an existing local directory" not in prompt
+    assert "open an existing local directory" in system_prompt(platform="windows", installed_folder_open=True)
+    assert "open an existing local directory" not in system_prompt(
+        platform="windows", guide=True, installed_folder_open=True
+    )
+    assert "open an existing local directory" not in system_prompt(platform="linux", installed_folder_open=True)
 
 
 async def run_tasks(ws, s, texts, via="user"):
@@ -393,6 +470,181 @@ def test_drive_uses_the_display_name_reported_for_an_opened_app(monkeypatch):
             )
             last = (await until(ws, "computer.commands"))["cmds"][0]
             assert last["line"] == 'done "OK"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "action", ['open "Calculator"', "click 10 10", "double 10 10", "press alt+tab", "press return", 'type "hello"']
+)
+def test_windows_desktop_drive_reobserves_after_open_before_using_keys(monkeypatch, action):
+    # 切换前台后，旧回合的键盘指令仍绑定切换前的帧。
+    # 该指令必须由新一轮观察重新生成，旧的完成结论也不能被采用。
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [[action, "press 1", 'done "obsolete"'], ["press 2", 'done "new"']], seen)
+    if action.startswith("type"):
+        from freefall.safety.gate import SafetyGate, Verdict
+
+        original = SafetyGate.assess
+
+        async def assess(self, cmd, *args, **kwargs):
+            if cmd.raw == action:
+                return Verdict("confirm", "test approval", 0.9, decision_ms=1.0, backend="test")
+            return await original(self, cmd, *args, **kwargs)
+
+        monkeypatch.setattr(SafetyGate, "assess", assess)
+
+    async def run():
+        async with client(
+            "drive", platform="windows", drive_consent=True, capabilities=["desktop.pause", "open.installed"]
+        ) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.verify_done = False
+            s.cfg.early_done_threshold = None
+            s.cfg.replan_check = False
+            await send(ws, "input.text.append", text="open Calculator and enter a digit after observing it")
+            if action == "press return" or action.startswith("type"):
+                prompt = await until(ws, "confirm.request")
+                await send(ws, "confirm.reply", confirm_id=prompt["confirm_id"], approved=True)
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == action and first["frame_seq"] == 17
+            await send(ws, "client.state", frontmost_app="Calculator")
+            observed = {"opened_app": "Calculator"} if action.startswith("open") else {}
+            await send(
+                ws, "computer.command.results", results=[dict(cmd_id=first["cmd_id"], at=1, ok=True, observed=observed)]
+            )
+            # 晚到的旧图像不能被误认为应用启动后的画面，使用客户端实际采集时间检查。
+            await timed_frame(ws, 18, 1.2, "white", captured=0.9)
+            await timed_frame(ws, 19, 2.0, "red", captured=1.8)
+            second = (await until(ws, "computer.commands"))["cmds"][0]
+            assert (second["line"], second["frame_seq"]) == ("press 2", 19)
+            await ack(ws, second)
+            await timed_frame(ws, 20, 3.0, "blue", captured=2.8)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "new"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+            assert len(seen) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("error", [None, "stale_target"])
+def test_windows_desktop_pause_during_replan_wait_resumes_on_new_frame(monkeypatch, error):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [["click 10 10", "press 1"], ["press 2", 'done "new"']], seen)
+
+    async def run():
+        async with client("drive", platform="windows", drive_consent=True, capabilities=["desktop.pause"]) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.verify_done = False
+            s.cfg.early_done_threshold = None
+            s.cfg.replan_check = False
+            await send(ws, "input.text.append", text="click the fixture and enter a digit")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == "click 10 10"
+            blocked = asyncio.Event()
+            wait = s.ring.wait_for
+
+            async def short_replan_wait(predicate, timeout, poll=None):
+                if not blocked.is_set() and not predicate(s.ring.newest()):
+                    blocked.set()
+                    return await wait(predicate, 0.2, poll)
+                return await wait(predicate, timeout, poll)
+
+            monkeypatch.setattr(s.ring, "wait_for", short_replan_wait)
+            await send(
+                ws,
+                "computer.command.results",
+                results=[dict(cmd_id=first["cmd_id"], at=1, ok=error is None, error=error)],
+            )
+            await asyncio.wait_for(blocked.wait(), 2)
+            await send(ws, "client.state", frames_held="user paused desktop task")
+            async with asyncio.timeout(2):
+                while s.frames_held is None:
+                    await asyncio.sleep(0.005)
+            await asyncio.sleep(0.3)
+            assert not s.stopped and not s.job.done() and len(seen) == 1
+            await send(ws, "client.state")
+            await timed_frame(ws, 18, 2.0, "red", captured=1.8)
+            second = (await until(ws, "computer.commands"))["cmds"][0]
+            assert (second["line"], second["frame_seq"]) == ("press 2", 18)
+            await ack(ws, second)
+            await timed_frame(ws, 19, 3.0, "blue", captured=2.8)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "new"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_windows_desktop_confirmation_replans_only_for_automatic_stale_target(monkeypatch, automatic):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [["press return", "press 1", 'done "old"'], ["press 2", 'done "new"']], seen)
+
+    async def run():
+        async with client("drive", platform="windows", drive_consent=True, capabilities=["desktop.pause"]) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.verify_done = False
+            s.cfg.early_done_threshold = None
+            s.cfg.replan_check = False
+            await send(ws, "input.text.append", text="enter a number in Calculator")
+            prompt = await until(ws, "confirm.request")
+            reply = dict(confirm_id=prompt["confirm_id"], approved=False)
+            if automatic:
+                reply["reason"] = "stale_target"
+            await send(ws, "confirm.reply", **reply)
+            if not automatic:
+                await until(ws, "task.updated", state="stopped")
+                assert len(seen) == 1
+                return
+            await timed_frame(ws, 18, 2.0, "red", captured=1.8)
+            second = (await until(ws, "computer.commands"))["cmds"][0]
+            assert (second["line"], second["frame_seq"]) == ("press 2", 18)
+            await ack(ws, second)
+            await timed_frame(ws, 19, 3.0, "blue", captured=2.8)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "new"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("error", ["open_not_found: not registered", "open_ambiguous: multiple matches"])
+def test_windows_desktop_replans_when_app_lookup_posts_nothing(monkeypatch, error):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [['open "Missing"', 'done "old"'], ["press 2", 'done "new"']], seen)
+
+    async def run():
+        async with client(
+            "drive", platform="windows", drive_consent=True, capabilities=["desktop.pause", "open.installed"]
+        ) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.verify_done = False
+            s.cfg.early_done_threshold = None
+            s.cfg.replan_check = False
+            await send(ws, "input.text.append", text="open an installed app")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == 'open "Missing"'
+            await send(
+                ws, "computer.command.results", results=[dict(cmd_id=first["cmd_id"], at=1, ok=False, error=error)]
+            )
+            await timed_frame(ws, 18, 2.0, "red", captured=1.8)
+            second = (await until(ws, "computer.commands"))["cmds"][0]
+            assert (second["line"], second["frame_seq"]) == ("press 2", 18)
+            await ack(ws, second)
+            await timed_frame(ws, 19, 3.0, "blue", captured=2.8)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "new"'
             await ack(ws, last)
             await until(ws, "task.updated", state="done")
 

@@ -5,15 +5,16 @@
 use std::ffi::c_void;
 
 use freefall_client_core::privacy::{ProcessProbe, WindowInfo};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -90,6 +91,49 @@ pub fn pid_of(h: HWND) -> u32 {
     // SAFETY: valid out pointer; an invalid hwnd yields pid 0.
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     pid
+}
+
+/// 一次用于授权或派发的窗口身份快照。窗口句柄区分同进程的多个窗口，
+/// 进程创建时间区分 Windows 回收 PID 后启动的新实例。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowIdentity {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub start_time: u64,
+}
+
+fn identity(h: HWND) -> Option<WindowIdentity> {
+    let (pid, effective_hwnd) = owner_of(h);
+    let started = start_time(pid)?;
+    (owner_of(h) == (pid, effective_hwnd)).then_some(WindowIdentity {
+        hwnd: h.0 as isize,
+        pid,
+        start_time: started,
+    })
+}
+
+/// 返回当前键盘目标的身份。查询期间发生窗口切换时拒绝使用此快照。
+pub fn foreground_identity() -> Option<WindowIdentity> {
+    // 安全性：仅查询窗口管理器，不持有或写入窗口句柄。
+    let before = unsafe { GetForegroundWindow() };
+    let result = identity(before)?;
+    (unsafe { GetForegroundWindow() } == before).then_some(result)
+}
+
+/// 返回物理坐标下的窗口身份。授权前后均查询实际命中窗口，避免旧坐标命中覆盖窗口。
+pub fn point_identity(x: f64, y: f64) -> Option<WindowIdentity> {
+    let physical = |value: f64| {
+        let value = value.floor();
+        (value >= i32::MIN as f64 && value <= i32::MAX as f64).then_some(value as i32)
+    };
+    let point = POINT {
+        x: physical(x)?,
+        y: physical(y)?,
+    };
+    // 安全性：只做屏幕点命中测试。坐标必须可表示为 Win32 POINT。
+    let before = unsafe { WindowFromPoint(point) };
+    let result = identity(before)?;
+    (unsafe { WindowFromPoint(point) } == before).then_some(result)
 }
 
 unsafe extern "system" fn collect(h: HWND, lparam: LPARAM) -> BOOL {

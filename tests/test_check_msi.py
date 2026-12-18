@@ -46,7 +46,7 @@ def good() -> dict:
         "Component": [
             c(k, v) for k, v in (("cLaunch", "INSTALLFOLDER"), ("cBrain", "INSTALLFOLDER"), ("cLic", "INSTALLFOLDER"))
         ]
-        + [c("cBinBrain", BIN), c("cExe", BIN), c("cPy", PY)],
+        + [c("cBinBrain", BIN), c("cExe", BIN), c("cPy", PY), c("cGui", BIN), c("cGuiConfig", BIN)],
         "File": [
             f("fLaunch", "cLaunch", "abcd.cmd|freefall.cmd"),
             f("fBrain", "cBrain", "efgh.cmd|freefall-brain.cmd"),
@@ -54,13 +54,15 @@ def good() -> dict:
             f("fBinBrain", "cBinBrain", "ijkl.cmd|freefall-brain.cmd"),
             f("fExe", "cExe", "mnop.exe|freefall-windows.exe"),
             f("fPy", "cPy", "python.exe"),
+            f("fGui", "cGui", "freefall-desktop.exe"),
+            f("fGuiConfig", "cGuiConfig", "freefall-desktop.exe.config"),
         ],
         "Shortcut": [
             {
                 "Shortcut": "FreefallStart",
                 "Directory_": "ProgramMenuFolder",
                 "Name": "Freefall",
-                "Target": "[INSTALLFOLDER]freefall.cmd",
+                "Target": "[INSTALLFOLDER]bin\\freefall-desktop.exe",
             }
         ],
         "Environment": [{"Environment": "FreefallPath", "Name": "=-*PATH", "Value": "[~];[INSTALLFOLDER]bin"}],
@@ -74,14 +76,17 @@ def good() -> dict:
                 "Target": "Freefall is installed in [INSTALLFOLDER]. Start it from the Start menu: Freefall.",
             }
         ],
-        "Property": [{"Property": "UpgradeCode", "Value": "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}"}],
+        "Property": [
+            {"Property": "UpgradeCode", "Value": "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}"},
+            {"Property": "ALLUSERS", "Value": "1"},
+        ],
     }
 
 
 def v020() -> dict:
     """What the published v0.2.0 MSI holds: no launchers, Shortcut, Dialog or CustomAction table."""
     t = good()
-    t["File"] = [r for r in t["File"] if r["File"] not in ("fLaunch", "fBinBrain")]
+    t["File"] = [r for r in t["File"] if r["File"] not in ("fLaunch", "fBinBrain", "fGui", "fGuiConfig")]
     for name in ("Shortcut", "Dialog", "CustomAction"):
         del t[name]
     t["InstallUISequence"] = [{"Action": "CostFinalize"}, {"Action": "ExecuteAction"}]
@@ -94,11 +99,37 @@ def test_a_complete_package_passes():
     assert paths["fPy"] == "brain\\python\\python.exe" and paths["fLaunch"] == "freefall.cmd"
 
 
+def test_current_user_msi_cannot_write_the_machine_path():
+    tables = good()
+    tables["Property"][0]["Value"] = "{FEFB2CB1-4180-4502-9BDB-04810C3588E6}"
+    tables["Property"][1]["Value"] = "2"
+    tables["Property"].append({"Property": "MSIINSTALLPERUSER", "Value": "1"})
+    directory = next(row for row in tables["Directory"] if row["Directory"] == "INSTALLFOLDER")
+    directory["DefaultDir"] = "FREEFA~1|Freefall Desktop"
+    tables["LaunchCondition"] = [
+        {"Condition": 'Installed OR NOT ALLUSERS OR (ALLUSERS = "2" AND MSIINSTALLPERUSER = "1")'}
+    ]
+    tables["Environment"][0]["Name"] = "=-PATH"
+    assert check_msi.problems(tables) == []
+    tables["Environment"][0]["Name"] = "=-*PATH"
+    assert any("PATH" in item for item in check_msi.problems(tables))
+    tables["Environment"][0]["Name"] = "=-PATH"
+    tables["Property"][1]["Value"] = "1"
+    assert any("ALLUSERS" in item for item in check_msi.problems(tables))
+    tables["Property"][1]["Value"] = "2"
+    directory["DefaultDir"] = "Freefall"
+    assert any("INSTALLFOLDER" in item for item in check_msi.problems(tables))
+    directory["DefaultDir"] = "Freefall Desktop"
+    del tables["LaunchCondition"]
+    assert any("LaunchCondition" in item for item in check_msi.problems(tables))
+
+
 def test_the_v020_package_fails_on_every_missing_piece():
     found = "\n".join(check_msi.problems(v020()))
     for needle in (
         "no freefall.cmd",
         "no bin\\freefall-brain.cmd",
+        "no bin\\freefall-desktop.exe",
         "no Shortcut table",
         "ExitDialog",
         "WelcomeEulaDlg",
@@ -115,8 +146,11 @@ def test_the_v020_package_fails_on_every_missing_piece():
         # The brain launcher in the top folder only: not found by name on PATH.
         (lambda t: t["File"].pop(3), "no bin\\freefall-brain.cmd"),
         (lambda t: t["File"].pop(5), "brain\\python\\python.exe"),
+        (lambda t: t["File"].pop(6), "no bin\\freefall-desktop.exe in the install folder"),
+        (lambda t: t["File"].pop(7), "no bin\\freefall-desktop.exe.config in the install folder"),
         (lambda t: t["Component"][0].update(Directory_=BIN), "no freefall.cmd"),
-        (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]freefall-brain.cmd"), "no Start menu entry"),
+        # CLI 启动器仍随包提供，开始菜单必须直接进入图形界面。
+        (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]freefall.cmd"), "no Start menu entry"),
         (lambda t: t["Shortcut"][0].update(Directory_="DesktopFolder"), "no Start menu entry"),
         (lambda t: t["Environment"][0].update(Value="[INSTALLFOLDER]"), "PATH"),
         (lambda t: t["InstallUISequence"].pop(), "ExitDialog"),
@@ -133,7 +167,7 @@ def test_each_missing_piece_fails(change, needle):
 
 def test_a_shortcut_to_the_file_key_and_a_dot_folder_pass():
     t = good()
-    t["Shortcut"][0]["Target"] = "[#fLaunch]"
+    t["Shortcut"][0]["Target"] = "[#fGui]"
     # "." adds no folder; "target:source" keeps the target.
     t["Directory"].append({"Directory": "dSame", "Directory_Parent": "INSTALLFOLDER", "DefaultDir": ".:src"})
     t["Component"][0]["Directory_"] = "dSame"
@@ -304,8 +338,31 @@ def test_msidll_fails_on_a_stream_in_a_checked_table():
 
 
 def test_the_readers_cover_every_table_the_check_uses():
-    used = set(re.findall(r'tables(?:\.get\(|\[)"(\w+)"', (ROOT / "scripts/ci/check_msi.py").read_text()))
+    source = (ROOT / "scripts/ci/check_msi.py").read_text(encoding="utf-8")
+    used = set(re.findall(r'tables(?:\.get\(|\[)"(\w+)"', source))
     assert used == set(check_msi.TABLES)
+
+
+def prepare_msi_build_checkout(root: Path) -> Path:
+    """准备运行离线打包回归测试所需的最小检出目录。"""
+    for name in ("scripts/ci/check_msi.py", "clients/windows/packaging/build-msi.ps1"):
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((ROOT / name).read_bytes())
+    client = root / "clients/target/release/freefall-windows.exe"
+    client.parent.mkdir(parents=True)
+    # 使用可由实际 CRT 检查读取的 PE 样本，保持检查覆盖在测试路径内。
+    client.write_bytes(pe(["kernel32.dll"]))
+    desktop = root / "clients/windows/desktop/build.ps1"
+    desktop.parent.mkdir()
+    # 测试止于下载前。这里仅隔离 GUI 编译器，实际 MSI 测试仍运行真实构建器。
+    desktop.write_text(
+        "param([string] $OutputPath)\n"
+        '[IO.File]::WriteAllText($OutputPath, "desktop")\n'
+        '[IO.File]::WriteAllText("$OutputPath.config", "desktop config")\n',
+        encoding="utf-8",
+    )
+    return client
 
 
 def test_ci_and_release_check_the_tables_before_installing():

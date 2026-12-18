@@ -6,6 +6,16 @@
   </picture>
 </h1>
 
+## Windows 11 edition · 0.3.8
+
+This repository builds on the MIT-licensed [Freefall project](https://github.com/walidboulanouar/freefall) with a native Windows 11 desktop client, keyboard and mouse control, configurable vision providers, task-scoped automatic authorization, private app capture, and an encrypted credential cache.
+
+- [Windows 11 中文快速开始](README.zh-CN.md)
+- [Windows installation and build instructions (中文)](docs/windows-11-usage.zh-CN.md)
+- [Windows release and validation notes (中文)](docs/windows-11-validation.zh-CN.md)
+
+The original Freefall project documentation follows below.
+
 <p align="center">
   <a href="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
@@ -21,6 +31,8 @@
 Freefall is a voice and screen agent for macOS that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
 
 ## Install
+
+[Windows 11 桌面客户端中文说明](README.zh-CN.md)
 
 macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). Windows and Linux are in preview: a Windows MSI (not signed yet) and a Linux AppImage are on the [releases page](https://github.com/walidboulanouar/freefall/releases).
 

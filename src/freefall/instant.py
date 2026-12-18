@@ -372,7 +372,9 @@ def _scaled(v: int, k: float) -> int:
     return int(math.copysign(max(40, round(abs(v) * k)), v))
 
 
-def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | None = None) -> list[str]:
+def plan(
+    intent: Intent, width: int, height: int, pointer: tuple[int, int] | None = None, *, windows_folder: bool = False
+) -> list[str]:
     """Command lines for `intent` on a frame of `width` x `height` pixels.
 
     `pointer` is the user's pointer in that frame's pixels, or None when it
@@ -398,7 +400,7 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
     if k == "type":
         return ["type " + quote(intent.text)]
     if k == "open":
-        if error := link_error(intent.text):
+        if error := link_error(intent.text, windows_folder=windows_folder):
             raise InstantError(error)
         if len(intent.text) > MAX_LINK_CHARS:
             raise InstantError(f"open address exceeds {MAX_LINK_CHARS} characters")

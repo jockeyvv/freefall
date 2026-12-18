@@ -57,6 +57,11 @@ pub fn hooks_lost(t: f64) -> [UserEvent; 2] {
     [esc(t), esc(t + 0.01)]
 }
 
+/// 普通进程的低级钩子观察不到发往更高完整性进程的输入，查询失败同样不能执行。
+pub fn observes_foreground(ours: Option<u32>, theirs: Option<u32>) -> bool {
+    matches!((ours, theirs), (Some(ours), Some(theirs)) if theirs <= ours)
+}
+
 /// Input that stops a typed line in drive mode: a key or button press or a
 /// scroll by the user, not the agent's own tagged input. Releases and plain
 /// pointer moves do not count.
@@ -118,6 +123,16 @@ mod tests {
         assert_eq!(a.observe(ours(0.0), true), Decision::Ignore);
         assert_eq!(a.observe(ours(0.1), true), Decision::Ignore);
         assert!(!a.kill.stopped());
+    }
+
+    #[test]
+    fn unknown_integrity_or_an_elevated_foreground_blocks_input() {
+        // 查询失败和高完整性前台都会使低权限钩子无法保证急停。
+        assert!(!observes_foreground(None, Some(0x2000)));
+        assert!(!observes_foreground(Some(0x2000), None));
+        assert!(!observes_foreground(Some(0x2000), Some(0x3000)));
+        assert!(observes_foreground(Some(0x2000), Some(0x2000)));
+        assert!(observes_foreground(Some(0x2000), Some(0x1000)));
     }
 
     #[test]

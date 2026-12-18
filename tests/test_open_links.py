@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from freefall import instant
-from freefall.commands import Command, Rejected, parse_line, quote
+from freefall.commands import Command, LineParser, Rejected, parse_line, quote
 from freefall.safety.gate import SafetyGate
 from test_brain import make
 from test_instant import ack, client, send, until
@@ -51,6 +51,24 @@ def test_unknown_scheme_never_falls_back_to_a_planner(address):
     assert isinstance(cmd, Rejected) and "open_scheme_refused" in cmd.reason
     with pytest.raises(instant.InstantError, match="open_scheme_refused"):
         instant.plan(instant.match("open " + address), 640, 400)
+
+
+@pytest.mark.parametrize("path", [r"E:\Workspace\test folder", "E:/Workspace/test folder"])
+def test_windows_folder_open_only_for_capable_clients(path):
+    line = "open " + quote(path)
+    assert isinstance(parse_line(line), Rejected)
+    parser = LineParser(windows_folder=True)
+    (command,) = parser.feed(line + "\n")
+    assert isinstance(command, Command) and command.args["text"] == path
+    intent = instant.match('open "' + path + '"')
+    assert instant.plan(intent, 640, 400, windows_folder=True) == [line]
+    with pytest.raises(instant.InstantError, match="open_scheme_refused"):
+        instant.plan(intent, 640, 400)
+
+
+@pytest.mark.parametrize("path", ["file:///C:/test", "custom:abc", "C:relative", "C:/test:stream"])
+def test_windows_folder_capability_preserves_scheme_refusals(path):
+    assert isinstance(parse_line("open " + quote(path), windows_folder=True), Rejected)
 
 
 @pytest.mark.parametrize(

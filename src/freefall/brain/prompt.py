@@ -260,6 +260,8 @@ def system_prompt(
     app_client: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
+    installed_app_open: bool = False,
+    installed_folder_open: bool = False,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -284,6 +286,21 @@ def system_prompt(
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
+        )
+    if installed_app_open and not guide and platform == "windows":
+        # 仅对明确声明支持的客户端展示。动作只接受系统应用目录中的名称或应用 ID。
+        windows_open = (
+            'open "App Name"            (open an installed Windows application by its exact Start menu name '
+            "or application ID and inspect the next screen before typing. Use Start search for ambiguous names.)\n"
+        )
+        prompt = prompt.replace("wait MS ", windows_open + "wait MS ", 1)
+    if installed_folder_open and not guide and platform == "windows":
+        prompt = prompt.replace(
+            "wait MS ",
+            'open "C:/absolute/folder" (open an existing local directory in File Explorer, then inspect its window. '
+            "Use forward slashes or doubled backslashes in the quoted path.)\n"
+            "wait MS ",
+            1,
         )
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")

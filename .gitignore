@@ -8,6 +8,7 @@ __pycache__/
 runs/
 .scratch/
 .tools/
+.build-tools/
 clients/windows/packaging/out/
 .DS_Store
 *.egg-info/
@@ -15,3 +16,7 @@ build/
 dist/
 .pytest_cache/
 *.sqlite
+# Local migration and workstation-specific acceptance records.
+docs/windows-11-handoff.zh-CN.md
+docs/windows-11-verification.zh-CN.md
+docs/superpowers/plans/

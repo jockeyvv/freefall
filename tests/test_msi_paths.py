@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from test_check_msi import prepare_msi_build_checkout
 
 SCRIPT = Path("clients/windows/packaging/build-msi.ps1")
 
@@ -16,11 +17,7 @@ SCRIPT = Path("clients/windows/packaging/build-msi.ps1")
 def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     root = tmp_path / checkout
     script = root / SCRIPT
-    script.parent.mkdir(parents=True)
-    shutil.copyfile(Path(__file__).resolve().parents[1] / SCRIPT, script)
-    exe = root / "clients/target/release/freefall-windows.exe"
-    exe.parent.mkdir(parents=True)
-    exe.write_bytes(b"fixture")
+    exe = prepare_msi_build_checkout(root)
     stage = script.parent / "out/stage"
     stage.mkdir(parents=True)
     stale = stage / "stale.txt"
@@ -37,7 +34,7 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     function Invoke-WebRequest { throw 'stopped before download' }
     try {
         $script = Join-Path $env:CHECKOUT 'clients\windows\packaging\build-msi.ps1'
-        & $script -PythonUrl offline -PythonSha256 ('0' * 64)
+        & $script -HostPython $env:TEST_HOST_PYTHON
     } catch {
         if ($_.Exception.Message -ne 'stopped before download') { throw }
         exit 0
@@ -47,9 +44,11 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     subprocess.run(
         [shutil.which("pwsh") or "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
         cwd=tmp_path,
-        env={**os.environ, "CHECKOUT": str(root)},
+        env={**os.environ, "CHECKOUT": str(root), "TEST_HOST_PYTHON": sys.executable},
         check=True,
         timeout=30,
     )
     assert not stale.exists()
-    assert (stage / "bin" / exe.name).read_bytes() == b"fixture"
+    assert (stage / "bin" / exe.name).read_bytes() == exe.read_bytes()
+    assert (stage / "bin/freefall-desktop.exe").is_file()
+    assert (stage / "bin/freefall-desktop.exe.config").is_file()

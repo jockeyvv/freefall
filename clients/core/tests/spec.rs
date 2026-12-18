@@ -96,6 +96,7 @@ fn client_payloads_fit_the_spec() {
             target_app: Some("FixtureApp".into()),
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             drive_consent: None,
+            confirmations: Some(true),
             platform: Some("windows".into()),
             owner_nonce: Some("0123456789abcdef".repeat(4)),
             owner_proof: Some("414478ee5e3b3849c5c20943ae231d5df63f434a806eda17eb925f534425b349".into()),
@@ -150,6 +151,7 @@ fn client_payloads_fit_the_spec() {
         &ConfirmReply {
             confirm_id: "c".into(),
             approved: false,
+            reason: Some("stale_target".into()),
         },
     );
     keys_fit(
@@ -160,6 +162,7 @@ fn client_payloads_fit_the_spec() {
             frontmost_app: None,
             pointer: Point { x: 1.0, y: 2.0 },
             drive_consent: Some(false),
+            frames_held: Some("paused".into()),
         },
     );
     let me = TargetBinding { pid: 1, start_time: 2 };

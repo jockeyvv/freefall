@@ -190,6 +190,9 @@ pub struct SessionCreate {
     pub capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+    /// 图形客户端明确要求 Brain 保留高风险人工确认。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<bool>,
     /// macos, windows or linux; absent: the brain assumes its own OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
@@ -256,6 +259,8 @@ pub struct InputNack {
 pub struct ConfirmReply {
     pub confirm_id: String,
     pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -272,6 +277,9 @@ pub struct ClientState {
     pub pointer: Point,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+    /// 暂停采集画面的原因。恢复后省略，并发送新的画面。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames_held: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -341,6 +349,9 @@ pub struct SessionCreated {
     /// Speech-to-text runs on this computer. Absent from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_local: Option<bool>,
+    /// 实际配置的屏幕处理端点主机名，按规划和安全检查角色列出。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_hosts: Option<std::collections::BTreeMap<String, String>>,
     /// The brain's answer to the owner proof: HMAC-SHA256(token,
     /// "freefall owner brain\n" + nonce). Absent when no proof was asked or
     /// the brain holds no token.
@@ -401,6 +412,22 @@ pub struct ConfirmRequest {
     pub countdown_s: f64,
 }
 
+/// 现有协议中的安全预览，桌面客户端用它绑定确认前的物理目标。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SafetyStarted {
+    pub cmd_id: String,
+    pub target: Option<Target>,
+    pub frame_seq: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SafetyFinished {
+    pub cmd_id: String,
+    #[serde(default)]
+    pub withdrawn: bool,
+    pub reason: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Say {
     pub text: String,
@@ -428,6 +455,11 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// 有 `task.outcome` 能力的客户端可区分任务完成和等待补充信息。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
@@ -436,6 +468,8 @@ pub enum BrainEvent {
     SessionCreated(SessionCreated),
     Label(LabelUpdated),
     Commands(Commands),
+    SafetyStarted(SafetyStarted),
+    SafetyFinished(SafetyFinished),
     ConfirmRequest(ConfirmRequest),
     Say(Say),
     Error(ErrorEvent),
@@ -452,6 +486,8 @@ impl BrainEvent {
         }
         Ok(match env.kind.as_str() {
             ev::SESSION_CREATED => BrainEvent::SessionCreated(data(&env)?),
+            ev::SAFETY_STARTED => BrainEvent::SafetyStarted(data(&env)?),
+            ev::SAFETY_FINISHED => BrainEvent::SafetyFinished(data(&env)?),
             ev::LABEL_UPDATED => BrainEvent::Label(data(&env)?),
             ev::COMMANDS => {
                 let mut batch: Commands = data(&env)?;
@@ -527,5 +563,19 @@ mod tests {
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
             BrainEvent::Other("clock.report".into())
         );
+    }
+
+    #[test]
+    fn parses_task_completion_notes_and_older_events() {
+        let text = r#"{"type":"task.updated","data":{"task_id":1,"state":"done","title":"计算","notes":["结果为 391"],"outcome":"completed"}}"#;
+        let BrainEvent::TaskUpdated(task) = BrainEvent::parse(text).unwrap() else {
+            panic!("expected task update");
+        };
+        assert_eq!(task.notes, ["结果为 391"]);
+        let text = r#"{"type":"task.updated","data":{"task_id":1,"state":"done","title":"计算"}}"#;
+        let BrainEvent::TaskUpdated(task) = BrainEvent::parse(text).unwrap() else {
+            panic!("expected task update");
+        };
+        assert!(task.notes.is_empty());
     }
 }

@@ -34,9 +34,13 @@ def instant_link(name: str) -> str | None:
     return None
 
 
-def link_error(name: str) -> str | None:
+def link_error(name: str, *, windows_folder: bool = False) -> str | None:
     """Plain app and folder names are resolved by the client as before."""
     name = name.strip()
+    if windows_folder and re.fullmatch(r"[A-Za-z]:[/\\][^:]*", name) and name.isprintable():
+        # Only a client that advertises opening local Windows directories may
+        # resolve a drive path. The native launcher checks existence and type.
+        return None
     if not SCHEME.match(name):
         return None
     if name.partition(":")[0].lower() not in {"http", "https", "mailto"}:

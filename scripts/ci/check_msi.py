@@ -11,9 +11,9 @@ clean Windows does not have.
 
 `tables` reads the MSI's own database, so it sees what the package ships, not
 what the sources say. It fails unless the package has:
-  - the launchers, the client, the brain's python.exe and LICENSE.txt, at
+  - the launchers, both Windows clients, the brain's python.exe and LICENSE.txt, at
     their paths under the install folder;
-  - the Start menu entry "Freefall" running freefall.cmd;
+  - the Start menu entry "Freefall" running the desktop client;
   - bin\\ added to PATH;
   - the setup pages (license, progress, a last page naming the folder);
   - the upgrade code of every earlier release, so it upgrades in place.
@@ -35,12 +35,16 @@ import sys
 from pathlib import Path
 
 UPGRADE_CODE = "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}"
+USER_UPGRADE_CODE = "{FEFB2CB1-4180-4502-9BDB-04810C3588E6}"
+DESKTOP_CLIENT = "bin\\freefall-desktop.exe"
 # Paths under the install folder, compared without case.
 REQUIRED_FILES = (
     "freefall.cmd",
     "freefall-brain.cmd",
     "bin\\freefall-brain.cmd",
     "bin\\freefall-windows.exe",
+    DESKTOP_CLIENT,
+    f"{DESKTOP_CLIENT}.config",
     "brain\\python\\python.exe",
     "LICENSE.txt",
 )
@@ -57,6 +61,7 @@ TABLES = (
     "Dialog",
     "InstallUISequence",
     "CustomAction",
+    "LaunchCondition",
     "Property",
 )
 VC_RUNTIME = re.compile(r"^(vcruntime\d+(_\d+)?|msvcp\d+(_\w+)?|vccorlib\d+|concrt\d+)\.dll$", re.IGNORECASE)
@@ -191,6 +196,25 @@ def install_paths(tables: dict[str, Table]) -> dict[str, str]:
 
 def problems(tables: dict[str, Table]) -> list[str]:
     out = []
+    props = {p["Property"]: p["Value"] for p in tables.get("Property", [])}
+    upgrade_code = props.get("UpgradeCode", "").upper()
+    current_user = upgrade_code == USER_UPGRADE_CODE
+    if upgrade_code not in (UPGRADE_CODE, USER_UPGRADE_CODE):
+        out.append(f"UpgradeCode {upgrade_code!r} does not identify either Freefall installation scope")
+    if props.get("ALLUSERS") != ("2" if current_user else "1") or props.get("MSIINSTALLPERUSER", "") != (
+        "1" if current_user else ""
+    ):
+        out.append("ALLUSERS does not match the Freefall installation scope")
+    if current_user and not any(
+        'ALLUSERS = "2" AND MSIINSTALLPERUSER = "1"' in row.get("Condition", "")
+        for row in tables.get("LaunchCondition", [])
+    ):
+        out.append("LaunchCondition does not protect the current-user installation scope")
+    directory = next((d for d in tables.get("Directory", []) if d["Directory"] == "INSTALLFOLDER"), {})
+    if directory.get("Directory_Parent") != "ProgramFiles64Folder" or _long(directory.get("DefaultDir", "")) != (
+        "Freefall Desktop" if current_user else "Freefall"
+    ):
+        out.append("INSTALLFOLDER does not match the Freefall installation scope")
     paths = install_paths(tables)
     shipped = {p.lower(): key for key, p in paths.items()}
     for want in REQUIRED_FILES:
@@ -200,8 +224,11 @@ def problems(tables: dict[str, Table]) -> list[str]:
     if "Shortcut" not in tables:
         out.append("no Shortcut table: no Start menu entry")
     else:
-        launcher = shipped.get("freefall.cmd")
-        targets = {"[installfolder]freefall.cmd"} | ({f"[#{launcher}]".lower()} if launcher else set())
+        # WiX 可以将快捷方式的目标编码为安装路径或 File 表的键。
+        desktop_key = shipped.get(DESKTOP_CLIENT)
+        targets = {f"[installfolder]{DESKTOP_CLIENT}"}
+        if desktop_key:
+            targets.add(f"[#{desktop_key}]".lower())
         entry = [
             s
             for s in tables["Shortcut"]
@@ -210,13 +237,14 @@ def problems(tables: dict[str, Table]) -> list[str]:
             and s.get("Target", "").lower() in targets
         ]
         if not entry:
-            out.append("Shortcut table: no Start menu entry Freefall running freefall.cmd")
+            out.append(f"Shortcut table: no Start menu entry Freefall running {DESKTOP_CLIENT}")
 
-    if not any(
-        re.fullmatch(r"[=+!*-]*PATH", e.get("Name", ""), re.IGNORECASE) and "[INSTALLFOLDER]bin" in e.get("Value", "")
-        for e in tables.get("Environment", [])
+    path_entries = [e for e in tables.get("Environment", []) if re.fullmatch(r"[=+!*-]*PATH", e["Name"], re.IGNORECASE)]
+    # Windows Installer 用 * 标记系统环境变量。检查所有 PATH 行，避免同一包同时写入两个作用域。
+    if not any("[INSTALLFOLDER]bin" in e.get("Value", "") for e in path_entries) or any(
+        ("*" in e["Name"]) == current_user for e in path_entries
     ):
-        out.append("Environment table: bin\\ is not added to PATH")
+        out.append("Environment table: bin\\ is not added to PATH in the expected installation scope")
 
     dialogs = {d["Dialog"] for d in tables.get("Dialog", [])}
     shown = {a["Action"] for a in tables.get("InstallUISequence", [])}
@@ -231,9 +259,6 @@ def problems(tables: dict[str, Table]) -> list[str]:
     ):
         out.append("the last page does not say where Freefall went (WIXUI_EXITDIALOGOPTIONALTEXT)")
 
-    props = {p["Property"]: p["Value"] for p in tables.get("Property", [])}
-    if props.get("UpgradeCode", "").upper() != UPGRADE_CODE:
-        out.append(f"UpgradeCode is {props.get('UpgradeCode')!r}, expected {UPGRADE_CODE}: it would not upgrade 0.2.0")
     return out
 
 

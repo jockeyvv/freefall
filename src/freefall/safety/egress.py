@@ -36,6 +36,37 @@ OFFLINE_PROVIDERS = frozenset({"fake"})
 SELF_HOSTED = frozenset({"openai-compatible", "ollama", "lmstudio", "vllm", "nemotron"})
 
 
+def screen_hosts(cfg: Config) -> dict[str, str]:
+    """披露任务路径实际配置的主机，不发送凭据、路径或查询串。"""
+    aliases = {
+        "openai-responses": "openai",
+        "openai-realtime": "openai",
+        "realtime": "openai",
+        "openai-decisions": "openai",
+        "decisions": "openai",
+        "claude": "anthropic",
+        "google": "gemini",
+        "gemini-decision": "gemini",
+        "gemini-live": "gemini",
+        "gemini-computer-use": "gemini",
+        "jev": "typesafe",
+    }
+    hosts = {}
+    for role, spec in (("planner", cfg.provider), ("decider", cfg.decider)):
+        vendor, rest = split_spec(spec)
+        if vendor in {"structured", "jev", "typesafe"} and ":" in rest:
+            vendor, _ = split_spec(rest)
+        vendor = aliases.get(vendor, vendor)
+        try:
+            host = urlsplit(cfg.base_url(vendor)).hostname
+        except ValueError:
+            # 在建立会话时不访问网络。无效端点由原有配置校验报告给任务。
+            continue
+        if host:
+            hosts[role] = host
+    return hosts
+
+
 def _loopback_server(cfg: Config, vendor: str) -> bool:
     try:
         url = cfg.base_url(vendor)

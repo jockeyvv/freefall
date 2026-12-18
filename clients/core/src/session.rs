@@ -29,6 +29,9 @@ pub struct ClientConfig {
     pub scope: CaptureScope,
     pub drive_consent: bool,
     pub confirm: ConfirmPolicy,
+    /// Windows 图形客户端支持已安装应用和可区分的任务结果。
+    pub desktop: bool,
+    pub task_auto: bool,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
@@ -46,6 +49,8 @@ impl ClientConfig {
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
+            desktop: false,
+            task_auto: false,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
         }
@@ -84,6 +89,9 @@ fn another_freefall(error: String) -> String {
 
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
+
+/// 平台可在派发前再次校验人工批准所绑定的物理目标。
+pub type CommandGuard = Box<dyn FnMut(&WireCommand) -> Result<(), String>>;
 
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
@@ -140,6 +148,9 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    paused: bool,
+    pending_confirmation: Option<(String, Instant)>,
+    command_guard: Option<CommandGuard>,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -174,6 +185,9 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            paused: false,
+            pending_confirmation: None,
+            command_guard: None,
             monitor: None,
             log: Vec::new(),
             said: Vec::new(),
@@ -215,6 +229,20 @@ impl<T: Transport> Client<T> {
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
+        if self.cfg.desktop {
+            capabilities.push("task.outcome".into());
+            capabilities.push("screen.hosts".into());
+            capabilities.push("desktop.pause".into());
+            if self.cfg.task_auto && self.cfg.mode == Mode::Drive && self.cfg.platform.as_deref() == Some("windows") {
+                capabilities.push("desktop.task_auto".into());
+            }
+            if target_app.is_none() {
+                capabilities.push("open.installed".into());
+                if self.cfg.platform.as_deref() == Some("windows") {
+                    capabilities.push("open.folder".into());
+                }
+            }
+        }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -236,6 +264,7 @@ impl<T: Transport> Client<T> {
             target_app,
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            confirmations: self.cfg.desktop.then_some(true),
             platform: self.cfg.platform.clone(),
             owner_nonce: None,
             owner_proof: None,
@@ -249,40 +278,45 @@ impl<T: Transport> Client<T> {
         }
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
-        let Some(expected) = expected else {
-            while Instant::now() < deadline {
-                let event = self.pump(deadline - Instant::now()).map_err(another_freefall)?;
-                if let Some(BrainEvent::SessionCreated(c)) = event {
-                    return Ok(c);
-                }
-            }
-            return Err("no session.created from the brain".into());
-        };
-        // Until the brain proves the token, nothing it sends is acted on:
-        // only session.created is read and every other event is dropped (no
-        // command runs, no element table or confirmation reply goes out), as
-        // in the Mac app. A brain started with a token closes a session that
-        // does not prove it; one that does not answer is no more ours.
-        while Instant::now() < deadline {
-            let text = match self.t.recv(deadline - Instant::now()) {
+        // 在会话建立和屏幕授权前，任何 Brain 都不能触发命令、确认或 UIA 查询。
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let text = match self.t.recv(remaining) {
                 Ok(None) | Ok(Some(Incoming::Binary(_))) => continue,
                 Ok(Some(Incoming::Text(t))) => t,
                 Ok(Some(Incoming::Closed)) => {
                     let why = closed(self.t.close_reason());
-                    return Err(another_freefall(format!("{NOT_OURS} ({why})")));
+                    return Err(another_freefall(if expected.is_some() {
+                        format!("{NOT_OURS} ({why})")
+                    } else {
+                        why
+                    }));
                 }
-                Err(e) => return Err(format!("{NOT_OURS} ({e})")),
+                Err(e) => {
+                    return Err(if expected.is_some() {
+                        format!("{NOT_OURS} ({e})")
+                    } else {
+                        e
+                    });
+                }
             };
             let Ok(BrainEvent::SessionCreated(c)) = BrainEvent::parse(&text) else {
                 continue;
             };
-            if !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, &expected)) {
+            if expected
+                .as_ref()
+                .is_some_and(|expected| !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, expected)))
+            {
                 return Err(NOT_OURS.into());
             }
             self.handle(&BrainEvent::SessionCreated(c.clone()))?;
             return Ok(c);
         }
-        Err(format!("{NOT_OURS} (no session.created from the brain)"))
+        let why = "no session.created from the brain";
+        Err(if expected.is_some() {
+            format!("{NOT_OURS} ({why})")
+        } else {
+            why.into()
+        })
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
@@ -292,7 +326,12 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
-        if self.stopped || self.guard.tripped().is_some() {
+        self.capture_once_with(|| true)
+    }
+
+    /// 抓帧可能需要等待桌面采集，发出像素前再次核对本机用户控制状态。
+    pub fn capture_once_with(&mut self, may_send: impl FnOnce() -> bool) -> Result<bool, String> {
+        if self.stopped || self.paused || self.guard.tripped().is_some() {
             return Ok(false);
         }
         // Live layout first (#748): bounds, windows and input must agree
@@ -315,6 +354,9 @@ impl<T: Transport> Client<T> {
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
+            return Ok(false);
+        }
+        if !may_send() {
             return Ok(false);
         }
         self.seq += 1;
@@ -427,15 +469,21 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                self.log.push(format!("confirm {:?}: {}", approved, r.summary));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
+                let deadline = Duration::try_from_secs_f64(r.countdown_s)
+                    .ok()
+                    .and_then(|duration| Instant::now().checked_add(duration));
+                if self.cfg.confirm == ConfirmPolicy::Interactive
+                    && !self.stopped
+                    && !self.paused
+                    && self.pending_confirmation.is_none()
+                    && let Some(deadline) = deadline
+                    && deadline > Instant::now()
+                {
+                    self.pending_confirmation = Some((r.confirm_id.clone(), deadline));
+                } else {
+                    let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                    self.send_confirmation(&r.confirm_id, approved)?;
+                }
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
@@ -460,7 +508,10 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::SafetyStarted(_)
+            | BrainEvent::SafetyFinished(_)
+            | BrainEvent::TaskUpdated(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -468,6 +519,9 @@ impl<T: Transport> Client<T> {
     /// Run queued commands up to a `wait` that is not over, and send their
     /// results. It never sleeps: frames, queries and stop go on meanwhile.
     fn run_queue(&mut self) -> Result<(), String> {
+        if self.paused || self.pending_confirmation.is_some() {
+            return Ok(());
+        }
         while let Some(c) = self.queue.front().cloned() {
             // The user moves first: a takeover or Esc twice since the last
             // command NACKs the rest, which then never run.
@@ -530,6 +584,11 @@ impl<T: Transport> Client<T> {
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        if !self.cfg.mode.posts_nothing()
+            && let Some(guard) = &mut self.command_guard
+        {
+            guard(c)?;
+        }
         if line.is_element() {
             return self.run_element(c, &line);
         }
@@ -575,7 +634,15 @@ impl<T: Transport> Client<T> {
                         hint,
                     });
                 }
-                Err(e)
+                if self.cfg.desktop && e == "interrupted: local pause or stop requested" {
+                    // 暂停可能打断分段输入。用下一帧的真实结果重新规划，不重放旧步骤。
+                    Err("paused_target".into())
+                } else {
+                    if e.starts_with("input_release_failed:") {
+                        self.log.push(format!("release failed: {e}"));
+                    }
+                    Err(e)
+                }
             }
         }
     }
@@ -611,6 +678,115 @@ impl<T: Transport> Client<T> {
         self.monitor = Some(monitor);
     }
 
+    pub fn set_command_guard(&mut self, guard: CommandGuard) {
+        self.command_guard = Some(guard);
+    }
+
+    /// 暂停时释放物理输入并废弃旧坐标和元素表。恢复后必须先捕获新画面。
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        if paused {
+            self.release_input();
+            self.wake = None;
+            self.frames.clear();
+            self.tables.clear();
+            self.last_table = None;
+        }
+    }
+
+    /// 用已有的屏幕暂停协议阻止 Brain 依据暂停前的画面派发后续步骤。
+    pub fn notify_frame_hold(&mut self, paused: bool, pointer: Point) -> Result<(), String> {
+        let state = ClientState {
+            held: self.b.input.held(),
+            frontmost_app: None,
+            pointer,
+            drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            frames_held: paused.then(|| "用户已暂停桌面任务".into()),
+        };
+        self.send(ev::CLIENT_STATE, &state)
+    }
+
+    /// 恢复时拒绝暂停前和暂停期间排队的命令。Brain 收到 stale_target 后会用新画面重新判断。
+    pub fn discard_waiting_commands(&mut self) -> Result<(), String> {
+        let at = self.now();
+        self.finished.extend(self.queue.drain(..).map(|command| CommandResult {
+            cmd_id: command.cmd_id,
+            ok: false,
+            at,
+            error: Some("stale_target".into()),
+            observed: None,
+        }));
+        self.wake = None;
+        self.send_results()
+    }
+
+    /// 上次发送的画面编号，平台用它关联授权时的原生窗口。
+    pub fn latest_frame_seq(&self) -> Option<u32> {
+        self.frames.back().map(|(id, _)| *id)
+    }
+
+    pub fn retains_frame(&self, id: u32) -> bool {
+        self.frames.iter().any(|(seq, _)| *seq == id)
+    }
+
+    /// 确认预览用与指针派发相同的映射，避免缩放后指向不同窗口。
+    pub fn map_point(&self, seq: u32, x: f64, y: f64) -> Option<(f64, f64)> {
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return None;
+        }
+        let (_, mapping) = self.frames.iter().find(|(id, _)| *id == seq)?;
+        mapping.to_global(x as i64, y as i64).ok()
+    }
+
+    pub fn awaiting_confirmation(&self, id: &str) -> bool {
+        self.pending_confirmation
+            .as_ref()
+            .is_some_and(|(current, _)| current == id)
+    }
+
+    /// 同一确认只能回复一次。Esc、暂停、超时均优先于批准。
+    pub fn reply_confirmation(&mut self, id: &str, approved: bool) -> Result<bool, String> {
+        self.reply_confirmation_with_reason(id, approved, None)
+    }
+
+    pub fn reject_stale_confirmation(&mut self, id: &str) -> Result<bool, String> {
+        self.reply_confirmation_with_reason(id, false, Some("stale_target"))
+    }
+
+    fn reply_confirmation_with_reason(
+        &mut self,
+        id: &str,
+        approved: bool,
+        reason: Option<&str>,
+    ) -> Result<bool, String> {
+        if !self.awaiting_confirmation(id) {
+            return Ok(false);
+        }
+        self.poll_user()?;
+        let (_, deadline) = self.pending_confirmation.take().expect("确认 ID 已核验");
+        let active = !self.paused && !self.stopped && Instant::now() < deadline;
+        let approved = approved && active;
+        self.send_confirmation_with_reason(id, approved, if active { reason } else { None })?;
+        Ok(approved)
+    }
+
+    fn send_confirmation(&mut self, id: &str, approved: bool) -> Result<(), String> {
+        self.send_confirmation_with_reason(id, approved, None)
+    }
+
+    fn send_confirmation_with_reason(&mut self, id: &str, approved: bool, reason: Option<&str>) -> Result<(), String> {
+        // 摘要可能含输入文字或文件名，仅供当次对话框使用。
+        self.log.push(format!("confirm: {approved}"));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: id.into(),
+                approved,
+                reason: reason.map(str::to_owned),
+            },
+        )
+    }
+
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
@@ -632,7 +808,7 @@ impl<T: Transport> Client<T> {
     /// `open "name"`: no input events. A session with a target app opens only
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -642,7 +818,9 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        let target = self.binding();
+        let via = self.b.input.open_app(name, target)?;
+        Ok(json!({ "via": via }))
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
@@ -769,6 +947,7 @@ impl<T: Transport> Client<T> {
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            frames_held: None,
         };
         self.send(ev::CLIENT_STATE, &state)
     }
@@ -789,6 +968,113 @@ impl<T: Transport> Drop for Client<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_confirmation_waits_for_the_matching_answer_and_denies_after_pause() {
+        use crate::transport::{Incoming, mem_pair};
+
+        let (connection, mut brain) = mem_pair();
+        let mut cfg = ClientConfig::new("freefall-windows/test");
+        cfg.mode = Mode::Drive;
+        cfg.confirm = ConfirmPolicy::Interactive;
+        let mut client = Client::new(cfg, connection, crate::fakes::backends(None).0);
+        let request = crate::protocol::ConfirmRequest {
+            confirm_id: "ask-current".into(),
+            cmd_id: Some("c_current".into()),
+            summary: "请确认此操作".into(),
+            countdown_s: 60.0,
+        };
+        client.handle(&BrainEvent::ConfirmRequest(request)).unwrap();
+
+        // 跨弹窗的答复不应被转发，暂停后到达的同一答复也只能作为拒绝。
+        assert!(!client.reply_confirmation("ask-old", true).unwrap());
+        assert!(brain.recv(Duration::from_millis(1)).unwrap().is_none());
+        client.set_paused(true);
+        assert!(!client.reply_confirmation("ask-current", true).unwrap());
+        let Some(Incoming::Text(reply)) = brain.recv(Duration::from_millis(100)).unwrap() else {
+            panic!("没有收到拒绝结果");
+        };
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["data"], json!({"confirm_id":"ask-current", "approved":false}));
+    }
+
+    #[test]
+    fn desktop_stale_confirmation_is_distinct_from_a_pause_or_user_rejection() {
+        use crate::transport::{Incoming, mem_pair};
+
+        let (connection, mut brain) = mem_pair();
+        let mut cfg = ClientConfig::new("freefall-windows/test");
+        cfg.mode = Mode::Drive;
+        cfg.confirm = ConfirmPolicy::Interactive;
+        let mut client = Client::new(cfg, connection, crate::fakes::backends(None).0);
+        for (id, paused) in [("stale", false), ("paused", true)] {
+            client
+                .handle(&BrainEvent::ConfirmRequest(crate::protocol::ConfirmRequest {
+                    confirm_id: id.into(),
+                    cmd_id: Some("c_current".into()),
+                    summary: "Test confirmation".into(),
+                    countdown_s: 60.0,
+                }))
+                .unwrap();
+            if paused {
+                client.set_paused(true);
+            }
+            assert!(!client.reject_stale_confirmation(id).unwrap());
+            let Some(Incoming::Text(reply)) = brain.recv(Duration::from_millis(10)).unwrap() else {
+                panic!("missing confirmation reply");
+            };
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["data"]["approved"], false);
+            assert_eq!(
+                reply["data"]["reason"],
+                if paused { Value::Null } else { json!("stale_target") }
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_resume_invalidates_pre_pause_coordinates() {
+        let (connection, _brain) = crate::transport::mem_pair();
+        let mut client = Client::new(
+            ClientConfig::new("freefall-windows/test"),
+            connection,
+            crate::fakes::backends(None).0,
+        );
+        client.frames.push_back((
+            1,
+            Mapping {
+                region: [0.0, 0.0, 100.0, 100.0],
+                frame: [100, 100],
+            },
+        ));
+        assert_eq!(client.map_point(1, 20.0, 30.0), Some((20.5, 30.5)));
+        client.set_paused(true);
+        assert!(!client.capture_once().unwrap());
+        client.set_paused(false);
+        assert_eq!(client.map_point(1, 20.0, 30.0), None);
+    }
+
+    #[test]
+    fn desktop_resume_discards_queued_launch_even_without_coordinates() {
+        use crate::transport::Incoming;
+
+        let (connection, mut brain) = crate::transport::mem_pair();
+        let mut client = Client::new(
+            ClientConfig::new("freefall-windows/test"),
+            connection,
+            crate::fakes::backends(None).0,
+        );
+        client.set_paused(true);
+        let launch = json!({"cmd_id": "launch-before-resume", "line": "open \"记事本\""});
+        client.queue.push_back(serde_json::from_value(launch).unwrap());
+        client.discard_waiting_commands().unwrap();
+        let Some(Incoming::Text(reply)) = brain.recv(Duration::from_millis(100)).unwrap() else {
+            panic!("暂停期间的应用启动没有收到结果");
+        };
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["data"]["results"][0]["error"], "stale_target");
+        assert!(client.queue.is_empty());
+    }
 
     #[test]
     fn a_refusal_hint_needs_one_unambiguous_input_family() {

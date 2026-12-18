@@ -12,12 +12,13 @@ from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
+from ..capture.ring import shows_after
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, Verdict, _unside
 from ..tasks.routines import Recording
 
 
@@ -42,6 +43,14 @@ CLIPBOARD_NOTICE = "I copied a picture to your clipboard. It replaced what you h
 # inside the 30 s the brain waits for a command. A longer line is refused here
 # before it gets a command id, and the model is told to split it.
 WINDOWS_DRIVE_TYPE_CHARS = 1_000
+
+
+def may_change_window(cmd: Command) -> bool:
+    """Actions that can activate a different window before the next line."""
+    if cmd.verb != "press":
+        return cmd.verb in {"open", "click", "double", "el_press", "el_focus"}
+    keys = {_unside(k) for k in cmd.args["keys"]}
+    return len(keys) > 1 or bool(keys & {"cmd", "return", "escape", "f1", "f11"})
 
 
 def type_too_long(cmd: Command, mode: str, platform: str | None) -> str | None:
@@ -141,6 +150,23 @@ class WireGate(SafetyGate):
 
         self.held = session.held
         self.line = session.typed_line
+        self.stale_confirm_cmd: str | None = None
+        self.approved_confirm_cmd: str | None = None
+
+    def ordered_verdict(self, cmd, v):
+        v = super().ordered_verdict(cmd, v)
+        # This grant is available only on an owner-authenticated Windows Drive
+        # session whose local UI obtains explicit consent before any task/frame.
+        if (
+            v.action == "confirm"
+            and self.s.owner
+            and self.s.platform == "windows"
+            and self.s.mode == "drive"
+            and self.s.consent
+            and "desktop.task_auto" in self.s.capabilities
+        ):
+            return Verdict("allow", v.reason + " (authorized for this task)", v.risk, v.decision_ms, v.backend)
+        return v
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
@@ -167,6 +193,8 @@ class WireGate(SafetyGate):
 
     async def ask(self, cmd, verdict):
         s = self.s
+        self.stale_confirm_cmd = None
+        self.approved_confirm_cmd = None
         key = uuid.uuid4().hex
         await s.label("Waiting for you")
         # A floor on the target names what the line lands on: `press space
@@ -187,6 +215,10 @@ class WireGate(SafetyGate):
             countdown_s=60,
         )
         await s.label("Working")
+        if approved == "stale_target":
+            self.stale_confirm_cmd = s.cmd_id
+        elif approved is True:
+            self.approved_confirm_cmd = s.cmd_id
         return approved is True
 
     async def finalize(self, cmd, v):
@@ -370,6 +402,8 @@ RECOVERY_HINTS = {
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
     "open_not_found": "no app or folder has that name on this computer. Use the exact app name, or do the job "
     "in an app that is already open.",
+    "open_ambiguous": "more than one installed application matches. Use the exact registered application ID or "
+    "open the application through the visible Start menu.",
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
@@ -496,6 +530,19 @@ class SessionBrain(Brain):
             el["dialog"] = context
         return el
 
+    async def _wait_replan_frame(self, predicate, failure):
+        """Wait for a changed target, or hand an explicit pause to the run loop."""
+        s = self.executor.s
+        can_pause = "desktop.pause" in s.capabilities
+        generation = s._frame_generation
+        if can_pause and s.frame_hold():
+            return
+        if not await s.ring.wait_for(
+            lambda f: (can_pause and (s.frames_held is not None or s._frame_generation != generation)) or predicate(f),
+            5,
+        ):
+            self.killswitch.trigger(failure)
+
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
@@ -525,6 +572,9 @@ class SessionBrain(Brain):
         cmd_id = s.cmd_id
         if preview:
             await s.emit("computer.safety.started", cmd_id=cmd_id, target=preview, frame_seq=frame.seq)
+        elif "desktop.pause" in s.capabilities and cmd.verb in MUTATING:
+            # 支持暂停后重新核对画面的桌面客户端也用帧编号绑定键盘操作。
+            await s.emit("computer.safety.started", cmd_id=cmd_id, frame_seq=frame.seq)
         else:
             await s.emit("computer.safety.started", cmd_id=cmd_id)
         try:
@@ -535,8 +585,17 @@ class SessionBrain(Brain):
                 # declined, stale target, repeat guard, stopped): the client
                 # takes the overlay back instead of leaving it on that target.
                 with suppress(Exception):
-                    await s.emit("computer.safety.finished", cmd_id=cmd_id, withdrawn=True)
+                    fields = {"cmd_id": cmd_id, "withdrawn": True}
+                    if "desktop.pause" in s.capabilities and timing.extra.get("error") == "stale_target":
+                        fields["reason"] = "stale_target"
+                    await s.emit("computer.safety.finished", **fields)
         timing.extra["cmd_id"] = s.cmd_id
+        confirmed_by_user = isinstance(self.gate, WireGate) and self.gate.approved_confirm_cmd == cmd_id
+        if confirmed_by_user:
+            self.gate.approved_confirm_cmd = None
+        if isinstance(self.gate, WireGate) and self.gate.stale_confirm_cmd == cmd_id:
+            self.gate.stale_confirm_cmd = None
+            timing.extra["error"] = "stale_confirmation"
         await self.report(timing)
         if timing.extra.get("repeat_skipped") or timing.extra.get("skipped"):
             # The repeat guard skipped it, or a stop landed while it was gated
@@ -555,9 +614,36 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
-            if error == "stale_target":
-                if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
-                    self.killswitch.trigger("no fresh frame")
+            if "desktop.pause" in s.capabilities and (
+                error == "paused_target" or (error and error.startswith("held:") and s.frame_hold(frame))
+            ):
+                # 外层规划循环已负责在暂停期间等待，只能用恢复后新一代的画面重新规划。
+                return
+            if error == "stale_confirmation" and self._recoveries < MAX_RECOVERIES:
+                self._recoveries += 1
+                self.feedback.append("确认前目标画面发生变化，操作未执行。请核对新画面，再规划并重新确认。")
+                await self._wait_replan_frame(
+                    lambda f: f.seq > frame.seq and f.meta.get("meta_received"),
+                    "no fresh frame after stale confirmation",
+                )
+            elif error == "stale_target":
+                await self._wait_replan_frame(lambda f: f.seq > frame.seq, "no fresh frame")
+            elif (
+                cmd.verb == "open"
+                and s.mode == "drive"
+                and s.platform == "windows"
+                and "desktop.pause" in s.capabilities
+                and isinstance(error, str)
+                and error.split(":", 1)[0] in {"open_not_found", "open_ambiguous"}
+                and self._recoveries < MAX_RECOVERIES
+            ):
+                # Registry lookup rejected the request before any ShellExecute call.
+                self._recoveries += 1
+                self.feedback.append(f"{cmd.raw} 未执行。{error}。请核对新画面，选择实际安装的应用。")
+                await self._wait_replan_frame(
+                    lambda f: f.seq > frame.seq and f.meta.get("meta_received"),
+                    "no fresh frame after application lookup refusal",
+                )
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
@@ -575,6 +661,25 @@ class SessionBrain(Brain):
                     x, y = ("x1", "y1") if cmd.verb == "drag" else ("x", "y")
                     hit = self._hit(cmd.args[x], cmd.args[y])
                 self.recording.acknowledge(cmd, hit)
+            if (
+                s.mode == "drive"
+                and s.platform == "windows"
+                and "desktop.pause" in s.capabilities
+                and (may_change_window(cmd) or confirmed_by_user)
+            ):
+                # 窗口切换或用户批准会使旧帧的窗口/输入计数失效。操作后重新观察，再规划。
+                self._done_summary = None
+                self._refused_turn = True
+                self.interrupt("window may have changed")
+                self.feedback.append(f"{cmd.raw} 已执行，后续步骤已取消。请核对新画面中的目标窗口，再规划剩余操作。")
+                await self._wait_replan_frame(
+                    lambda f: (
+                        f.seq > frame.seq
+                        and f.meta.get("meta_received")
+                        and shows_after(f, self._last_dispatch_t, self._last_dispatch_client_t)
+                    ),
+                    "no fresh frame after possible window change",
+                )
 
     def refuses_long_type(self, cmd, timing, assessment) -> bool:
         """A Windows Drive `type` line over WINDOWS_DRIVE_TYPE_CHARS is refused
@@ -655,7 +760,16 @@ class SessionBrain(Brain):
         # The table read for this frame, as a planner turn waits for it
         # (BrainLoop._turn): the client sends it just after the frame.
         table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
-        commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
+        commands = [
+            parse_line(
+                line,
+                width=frame.width,
+                height=frame.height,
+                elements=table,
+                windows_folder=self.cfg.installed_folder_open,
+            )
+            for line in lines
+        ]
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
         self.task = "Direct commands"

@@ -355,7 +355,13 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
 
 
 def parse_line(
-    line: str, *, width: int | None = None, height: int | None = None, index: int = 0, elements=None
+    line: str,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    index: int = 0,
+    elements=None,
+    windows_folder: bool = False,
 ) -> Parsed | None:
     """Parse one line. Returns None for blank lines and prose.
 
@@ -432,7 +438,7 @@ def parse_line(
         if verb == "open":
             if not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
                 return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
-            if error := link_error(text):
+            if error := link_error(text, windows_folder=windows_folder):
                 return bad(error)
         return Command(verb, {"text": text}, raw, index)
 
@@ -642,6 +648,7 @@ class LineParser:
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
+    windows_folder: bool = False
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -674,11 +681,25 @@ class LineParser:
             line = rest
         if self.space == NORM1000:
             # Validate on the grid (0..1000 inclusive), then convert.
-            p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements)
+            p = parse_line(
+                line,
+                width=GRID + 1,
+                height=GRID + 1,
+                index=self.count,
+                elements=self.elements,
+                windows_folder=self.windows_folder,
+            )
             if isinstance(p, Command):
                 p = grid_to_frame(p, self.width, self.height)
         else:
-            p = parse_line(line, width=self.width, height=self.height, index=self.count, elements=self.elements)
+            p = parse_line(
+                line,
+                width=self.width,
+                height=self.height,
+                index=self.count,
+                elements=self.elements,
+                windows_folder=self.windows_folder,
+            )
         if p is None:
             if stripped:
                 self.prose.append(stripped)

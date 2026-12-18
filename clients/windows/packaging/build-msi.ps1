@@ -34,7 +34,11 @@ param(
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
   [string] $Version = "0.3.0",
-  [string] $WixVersion = "5.0.2"
+  [string] $WixVersion = "5.0.2",
+  # 在独立的 out 子目录构建，避免已安装或正在使用的旧版本锁定暂存文件。
+  [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9._-]*$')] [string] $OutputSubdirectory,
+  # 当前用户版使用独立升级标识，并且只写入用户 PATH 和开始菜单。
+  [switch] $CurrentUser
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,12 +47,13 @@ Set-StrictMode -Version Latest
 $Here = $PSScriptRoot
 $Root = (Resolve-Path -LiteralPath (Join-Path $Here "..\..\..")).Path
 $Out = Join-Path $Here "out"
+if ($OutputSubdirectory) { $Out = Join-Path $Out $OutputSubdirectory }
 $Stage = Join-Path $Out "stage"
 
 if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "bin"), (Join-Path $Stage "brain") | Out-Null
 
-Write-Host "1/4 client (release)"
+Write-Host "1/4 构建 Windows 客户端（Release）"
 # No build-machine paths in the binary: panic locations name the checkout
 # and the cargo registry (which holds the user name); map both to neutral names.
 # The C runtime is linked in (crt-static): a clean Windows has no Visual C++
@@ -67,6 +72,15 @@ try {
 Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
 & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-windows.exe")
 if ($LASTEXITCODE -ne 0) { throw "the client needs a Visual C++ runtime DLL (see above)" }
+
+# 图形客户端与 Rust 执行器放在同一目录，安装后由图形客户端启动此处的执行器。
+# 同名配置随可执行文件一起交付，使系统 .NET Framework 按正确的 DPI 模式启动。
+$DesktopExe = Join-Path $Stage "bin\freefall-desktop.exe"
+& (Join-Path $Here "..\desktop\build.ps1") -OutputPath $DesktopExe
+if (-not (Test-Path -LiteralPath $DesktopExe -PathType Leaf) -or
+    -not (Test-Path -LiteralPath "$DesktopExe.config" -PathType Leaf)) {
+  throw "图形客户端构建未生成可执行文件或 DPI 配置"
+}
 
 Write-Host "2/4 python.org embeddable Python $PythonVersion, checked and signed"
 $PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
@@ -107,6 +121,9 @@ $PsfThumbprints = @(
 $MsSigners = @{
   "2650247AC56048BC7928663C02733D25898A1D6E" = "Microsoft Windows Software Compatibility Publisher"  # embedded
   "AD714D3C4B2B794A95441375C954130E9109EF4C" = "Microsoft Windows"  # Windows system catalog
+  # Windows 11 26100 返回另一份系统目录签名。两个 DLL 的内嵌签名已用
+  # SignTool /pa 独立验证，内嵌签名仍对应上方固定的微软发布者证书。
+  "667BBA1E1F478221AA65DE4F75187A751B03A453" = "Microsoft Windows"
 }
 $MsFiles = @("vcruntime140.dll", "vcruntime140_1.dll")
 $PeFilter = { $_.Extension -in @(".exe", ".dll", ".pyd") }
@@ -233,11 +250,8 @@ if ($LASTEXITCODE -ne 0) { throw "the bundled brain does not import" }
 # What mcp needs of the pruned pywin32 (Job Objects for stdio child processes).
 & $Python -I -B -c "import pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('pywin32 ok')"
 if ($LASTEXITCODE -ne 0) { throw "pywin32 as pruned does not import" }
-# The launchers: freefall.cmd (the Start menu entry) starts the brain through
-# freefall-brain.cmd and asks for tasks; bin\freefall-brain.cmd runs that one
-# from PATH, which holds only bin\ (public #1105). cmd.exe runs them, so no
-# new program ships. Written with CRLF line ends: cmd can miss a `goto` label
-# in a file with LF only, whatever the checkout's line ends are.
+# 保留命令行入口和 PATH 中的 Brain 启动器。cmd.exe 可能漏读仅使用 LF 的标签，
+# 因此启动器统一写成 CRLF，与代码检出的换行符设置无关。
 function Test-Ascii([string] $Text) { -not @($Text.ToCharArray() | Where-Object { [int] $_ -gt 127 }) }
 foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd")) {
   $Text = [IO.File]::ReadAllText((Join-Path $Here $Launcher))
@@ -292,7 +306,10 @@ if (-not (Test-Path -LiteralPath (Join-Path $Tools "wix.exe"))) {
   if ($LASTEXITCODE -ne 0) { throw "cannot install WiX $WixVersion" }
 }
 $Wix = Join-Path $Tools "wix.exe"
-$Msi = Join-Path $Out "Freefall-$Version-x64.msi"
+$TargetName = if ($CurrentUser) { "Freefall-$Version-x64-user.msi" } else { "Freefall-$Version-x64.msi" }
+$Msi = Join-Path $Out $TargetName
+$ScopeArgs = @()
+if ($CurrentUser) { $ScopeArgs = @('-d', 'PerUser=1') }
 # The UI extension (license, progress and last pages), pinned to the WiX
 # version, in a cache under out\ (wix reads .wix\extensions in the current
 # folder) so no extension from this machine's global cache is used.
@@ -302,7 +319,7 @@ try {
   & $Wix extension add $UiExt
   if ($LASTEXITCODE -ne 0) { throw "cannot add $UiExt" }
   & $Wix build (Join-Path $Here "Freefall.wxs") -arch x64 -ext $UiExt `
-    -d "Version=$Version" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" -o $Msi
+    -d "Version=$Version" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" @ScopeArgs -o $Msi
   if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
 } finally {
   Pop-Location

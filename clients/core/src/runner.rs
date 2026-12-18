@@ -18,7 +18,8 @@ use crate::disclosure;
 use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
-use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
+use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode, SessionCreated};
+use crate::safety::ConfirmPolicy;
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
@@ -33,17 +34,30 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    /// A Windows GUI task can explicitly grant all confirmable operations together.
+    pub task_auto: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    parse(args, false)
+}
+
+/// 图形入口与 CLI 共用参数语义。Drive 由图形入口逐项任务征求同意。
+pub fn parse_desktop_args(args: &[String]) -> Result<Args, String> {
+    parse(args, true)
+}
+
+fn parse(args: &[String], desktop: bool) -> Result<Args, String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
         mode: Mode::DryRun,
         private: None,
         fake: false,
-        seconds: 30,
+        // 图形任务沿用 Brain 的配置时限，包括高风险操作的确认窗口。
+        seconds: if desktop { u64::MAX } else { 30 },
         yes: false,
+        task_auto: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -56,20 +70,19 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--task-auto" if desktop => a.task_auto = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
+    if a.mode == Mode::Drive && !desktop {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    }
+    if desktop && (a.yes || a.fake || a.text.is_some()) {
+        return Err("桌面模式通过本机进程通道接收任务及授权".into());
+    }
+    if a.task_auto && a.mode != Mode::Drive {
+        return Err("全自动授权仅适用于实际操作模式".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -209,33 +222,8 @@ pub fn run_with_output(
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
-    let mut cfg = ClientConfig::new(client_name);
-    // A brain this launch started proves its token before anything is sent
-    // (Session::start fails otherwise); any other brain is named unverified.
-    cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
-    let verified = cfg.owner_token.is_some();
-    cfg.mode = a.mode;
-    if let Some(name) = &a.private {
-        // Select once. Capture still checks the bound instance on every frame.
-        let display = if cfg.platform.as_deref() == Some("windows") {
-            match backends.capture.displays().as_slice() {
-                [] => return Err("no display".into()),
-                [only] => only.id,
-                displays => private_display(hooks.target, displays, &backends.capture.windows())
-                    .ok_or_else(|| format!("no visible window of {name:?} on any display"))?,
-            }
-        } else {
-            1
-        };
-        cfg.scope = CaptureScope::Private {
-            display,
-            binding: hooks.target,
-            name: name.clone(),
-        };
-    }
-    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
-    let mut c = Client::new(cfg, t, backends);
-    c.set_user_monitor(hooks.user_events);
+    let mut c = connect(client_name, a, backends, &mut hooks, false)?;
+    let verified = c.cfg.owner_token.is_some();
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
@@ -252,12 +240,8 @@ pub fn run_with_output(
         output(NO_SCREEN_SENT.into());
         return Ok(());
     };
-    // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
-        // A brain on another machine receives the screen itself.
-        let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
-        recipients.extend(disclosure::brain_recipient(&a.brain));
-        gate.check(&recipients, &mut output)?;
+        gate.check(&screen_recipients(a, &created), &mut output)?;
     }
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
@@ -291,16 +275,63 @@ pub fn run_with_output(
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
     }
-    // Windows Background input refusals, one hint per command (public #900).
     for hint in c.refusal_hints() {
         output(hint);
     }
-    // The rest of the session log: capture refusals, brain errors,
-    // confirmations and release failures (public #907, #806).
     for line in log_lines("log", c.log.drain(..)) {
         output(line);
     }
     outcome
+}
+
+/// 连接共用本机 Brain、绑定 Private 目标及安装输入监听。Desktop 仅在取得本任务同意后调用。
+pub fn connect(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: &mut RunHooks,
+    desktop: bool,
+) -> Result<Client<WsTransport>, String> {
+    let mut cfg = ClientConfig::new(client_name);
+    // A brain this launch started proves its token before anything is sent
+    // (Session::start fails otherwise); any other brain is named unverified.
+    cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
+    cfg.mode = a.mode;
+    if desktop {
+        cfg.drive_consent = a.mode == Mode::Drive;
+        cfg.confirm = ConfirmPolicy::Interactive;
+        cfg.desktop = true;
+        cfg.task_auto = a.task_auto && a.mode == Mode::Drive;
+    }
+    if let Some(name) = &a.private {
+        // Select once. Capture still checks the bound instance on every frame.
+        let display = if cfg.platform.as_deref() == Some("windows") {
+            match backends.capture.displays().as_slice() {
+                [] => return Err("no display".into()),
+                [only] => only.id,
+                displays => private_display(hooks.target, displays, &backends.capture.windows())
+                    .ok_or_else(|| format!("no visible window of {name:?} on any display"))?,
+            }
+        } else {
+            1
+        };
+        cfg.scope = CaptureScope::Private {
+            display,
+            binding: hooks.target,
+            name: name.clone(),
+        };
+    }
+    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
+    let mut c = Client::new(cfg, t, backends);
+    c.set_user_monitor(std::mem::replace(&mut hooks.user_events, Box::new(Vec::new)));
+    Ok(c)
+}
+
+/// 统一终端和图形客户端披露的接收方名称。
+pub fn screen_recipients(a: &Args, created: &SessionCreated) -> Vec<String> {
+    let mut recipients = disclosure::recipients(created, &disclosure::env_base_url);
+    recipients.extend(disclosure::brain_recipient(&a.brain));
+    recipients
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
@@ -664,6 +695,18 @@ mod tests {
     fn yes_is_a_flag() {
         assert!(parse_args(&s(&["--yes"])).unwrap().yes);
         assert!(!parse_args(&s(&[])).unwrap().yes);
+    }
+
+    #[test]
+    fn task_auto_is_an_explicit_desktop_drive_option() {
+        assert!(
+            parse_desktop_args(&s(&["--mode", "drive", "--task-auto"]))
+                .unwrap()
+                .task_auto
+        );
+        assert!(!parse_desktop_args(&s(&["--mode", "drive"])).unwrap().task_auto);
+        assert!(parse_desktop_args(&s(&["--task-auto"])).is_err());
+        assert!(parse_args(&s(&["--task-auto"])).is_err());
     }
 
     #[test]

@@ -22,12 +22,13 @@ def planner(monkeypatch, *lines):
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Planner())
 
 
-async def run_task(mode="dry-run", approve=True, stop_when=None):
+async def run_task(mode="dry-run", approve=True, stop_when=None, capabilities=()):
     """Every event of one typed task: commands acknowledged, confirmations
     answered with `approve`, until the task ends (or, after a declined
     confirmation, half a second later, then Stop)."""
     seen = []
     async with client(mode, platform="macos") as (ws, s):
+        s.capabilities.update(capabilities)
         await send(ws, "input.text.append", text="do the task")
         declined_at = None
         loop = asyncio.get_running_loop()
@@ -72,6 +73,15 @@ def test_lines_without_a_point_send_no_target(monkeypatch):
     seen, _ = asyncio.run(run_task())
     started = [e["data"] for e in seen if e["type"] == "computer.safety.started"]
     assert started and all("target" not in d and "frame_seq" not in d for d in started)
+
+
+def test_desktop_keyboard_preview_names_its_frame_without_a_pointer_target(monkeypatch):
+    planner(monkeypatch, "press return", 'done "ok"')
+    seen, _ = asyncio.run(run_task(capabilities=("desktop.pause",)))
+    started = [e["data"] for e in seen if e["type"] == "computer.safety.started"]
+    first = started[0]
+    assert first["frame_seq"] == 17 and "target" not in first
+    assert all("frame_seq" not in d for d in started[1:])
 
 
 def test_a_declined_line_shows_its_target_but_never_reaches_the_client(monkeypatch):

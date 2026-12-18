@@ -73,7 +73,16 @@ pub struct StartedBrain {
 impl StartedBrain {
     /// Start `cmd` and wait up to `wait` for it to listen at `addr`. The
     /// error says why it did not, with what the brain printed.
-    pub fn start(mut cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+    pub fn start(cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
+        Self::start_while(cmd, addr, wait, || true)
+    }
+
+    fn start_while(
+        mut cmd: Command,
+        addr: SocketAddr,
+        wait: Duration,
+        keep_running: impl Fn() -> bool,
+    ) -> Result<Self, String> {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -96,6 +105,9 @@ impl StartedBrain {
         let mut brain = StartedBrain { child, output, readers };
         let start = Instant::now();
         loop {
+            if !keep_running() {
+                return Err("已取消启动本地 Brain".into());
+            }
             if let Ok(Some(status)) = brain.child.try_wait() {
                 brain.stop();
                 return Err(format!(
@@ -213,6 +225,56 @@ const PROBE_WAIT: Duration = Duration::from_secs(1);
 /// used as it is, unverified. Outside an install nothing is started.
 pub fn ensure(url: &str, exe: &Path, wait: Duration) -> Result<Ensured, String> {
     ensure_with(url, exe, wait, owner::from_env(url))
+}
+
+/// 图形客户端优先启动自己能验证的 Brain，让本任务的模型设置随该进程生效。
+/// 开发时可用 FREEFALL_PYTHON 指向已经安装 Freefall 的虚拟环境解释器。
+#[cfg(windows)]
+pub fn ensure_desktop(
+    url: &str,
+    exe: &Path,
+    provider: Option<&str>,
+    keep_running: impl Fn() -> bool,
+) -> Result<Ensured, String> {
+    use std::os::windows::process::CommandExt;
+
+    let python = std::env::var_os("FREEFALL_PYTHON")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| bundled_python(exe));
+    let Some(python) = python else {
+        if provider.is_some() {
+            return Err("设置模型需要安装包内的 Brain，或以 FREEFALL_PYTHON 指定项目虚拟环境".into());
+        }
+        return ensure(url, exe, START_WAIT);
+    };
+    if !python.is_absolute() || !python.is_file() {
+        return Err("FREEFALL_PYTHON 必须指向有效的 Python 解释器绝对路径".into());
+    }
+    let asked = freefall_client_core::transport::loopback_addr(url)?;
+    let Place::Start { addr, .. } = owner::place(asked, &|addr| {
+        if listening(addr) {
+            owner::Listener::Other
+        } else {
+            owner::Listener::Nothing
+        }
+    })?
+    else {
+        unreachable!("图形客户端仅在空闲端口启动自己的 Brain");
+    };
+    let token = owner::random_hex()?;
+    let mut cmd = command(&python, addr, &token);
+    // Rust GUI 子进程已经重定向输入输出，Brain 无需另外弹出控制台抢占焦点。
+    cmd.creation_flags(0x0800_0000);
+    if let Some(provider) = provider {
+        cmd.arg("--app-provider").arg(provider);
+    }
+    let started = StartedBrain::start_while(cmd, addr, START_WAIT, keep_running)?;
+    Ok(Ensured {
+        started: Some(started),
+        url: owner::url(addr),
+        owner_token: Some(token),
+    })
 }
 
 /// [`ensure`] with the launcher's token for `url` (None: no launcher).

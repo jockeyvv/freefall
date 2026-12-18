@@ -13,6 +13,9 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use freefall_client_core::backend::{Accessibility, AxAction};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
@@ -69,6 +72,7 @@ unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
 pub struct WinAx {
     /// Background mode (#747): focus-stealing UIA actions are refused.
     background: bool,
+    inhibit: Arc<AtomicBool>,
     uia: IUIAutomation,
     cache: IUIAutomationCacheRequest,
     /// Live elements of the last read, indexed by `UiaElement::handle`.
@@ -78,6 +82,10 @@ pub struct WinAx {
 
 impl WinAx {
     pub fn new(background: bool) -> Result<WinAx, String> {
+        Self::with_inhibit(background, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub(crate) fn with_inhibit(background: bool, inhibit: Arc<AtomicBool>) -> Result<WinAx, String> {
         // SAFETY: COM is initialized (MTA) by win::init.
         unsafe {
             let uia: IUIAutomation =
@@ -96,6 +104,7 @@ impl WinAx {
                 .map_err(err("tree filter"))?;
             Ok(WinAx {
                 background,
+                inhibit,
                 uia,
                 cache,
                 store: Vec::new(),
@@ -231,6 +240,7 @@ impl Accessibility for WinAx {
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        super::ensure_action_allowed(&self.inhibit)?;
         let start = probe::memo_start_time();
         let found = uia::locate(&self.last, element, &start, target)
             .ok_or("stale_target")?
@@ -257,6 +267,8 @@ impl Accessibility for WinAx {
             None
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
+        // 元素查询可能跨进程且耗时。靠近实际调用时重新检查急停和桌面状态。
+        super::ensure_action_allowed(&self.inhibit)?;
         // SAFETY: pattern calls on a live element of the bound target.
         unsafe {
             match &act {

@@ -29,6 +29,9 @@ pub mod uia;
 pub mod winlist;
 
 #[cfg(windows)]
+mod desktop;
+
+#[cfg(windows)]
 pub mod win;
 
 use freefall_client_core::consent::Gate;
@@ -61,6 +64,10 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.first().is_some_and(|arg| arg == "--desktop") {
+        return desktop::main(&args[1..]);
+    }
     let a = match runner::parse_args(&args) {
         Ok(a) => a,
         Err(e) => {

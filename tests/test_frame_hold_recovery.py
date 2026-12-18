@@ -155,6 +155,37 @@ def test_approving_a_confirmation_after_a_hold_does_not_send_the_action(monkeypa
     asyncio.run(run())
 
 
+def test_desktop_pause_before_dispatch_replans_from_the_resumed_frame(monkeypatch):
+    async def run():
+        async with client("background", target_app="FixtureApp") as (ws, s):
+            s.capabilities.add("desktop.pause")
+            label = s.label
+            paused = asyncio.Event()
+
+            async def pause_in_label(value):
+                if value == "Working" and not paused.is_set():
+                    s.note_frames_held(HELD)
+                    paused.set()
+                await label(value)
+
+            monkeypatch.setattr(s, "label", pause_in_label)
+            brain = s.brain(planning=True, model=FakeProvider(script='click 10 10\ndone "ok"\n'))
+            brain.cfg.verify_done = False
+            brain.cfg.early_done_threshold = None
+            brain.cfg.replan_check = False
+            work = asyncio.create_task(brain.run("click the fixture button"))
+            await asyncio.wait_for(paused.wait(), 2)
+            await eventually(lambda: brain._refused_turn or work.done())
+            assert not brain.killswitch.stopped
+            await clear(ws, s)
+            await ws.send(frame(18))
+            commands, _ = await finish(ws, work)
+            assert any(command["line"] == "click 10 10" for command in commands)
+            assert all(command["frame_seq"] == 18 for command in commands)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("op", ["observe", "decide", "live", "mcp"])
 def test_a_clear_waits_for_a_new_frame_before_observing_judging_or_acting(monkeypatch, op):
     async def run():

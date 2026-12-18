@@ -18,6 +18,15 @@ def _cfg(**kw):
     return Config(**base)
 
 
+def test_desktop_screen_disclosure_uses_actual_endpoint_hosts(monkeypatch):
+    # 自定义 OpenAI 网关与 TOML 自托管判定服务都应显式披露，令牌和路径不能带入会话。
+    monkeypatch.setenv("FREEFALL_OPENAI_BASE_URL", "https://model-gateway.example.test/private/api")
+    monkeypatch.delenv("FREEFALL_OLLAMA_BASE_URL", raising=False)
+    cfg = _cfg(provider="openai:gpt-4o", decider="structured:ollama:model")
+    cfg.base_urls["ollama"] = "https://review.example.test/internal"
+    assert egress.screen_hosts(cfg) == {"planner": "model-gateway.example.test", "decider": "review.example.test"}
+
+
 @pytest.mark.parametrize(
     "kind, spec",
     [

@@ -141,6 +141,11 @@ impl Stream {
         let pool =
             Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, 2, size).map_err(err("frame pool"))?;
         let session = pool.CreateCaptureSession(&item).map_err(err("session"))?;
+        // Pointer position is reported separately. The approval dialog moves
+        // the pointer, which must not change the pixels used to verify a target.
+        session
+            .SetIsCursorCaptureEnabled(false)
+            .map_err(err("cursor capture"))?;
         session.StartCapture().map_err(err("start"))?;
         Ok(Stream {
             pool,

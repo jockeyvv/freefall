@@ -1,13 +1,8 @@
-"""What a Windows user sees after installing the MSI (public #920, #925).
+"""验证 Windows MSI 的安装向导、开始菜单入口和卸载契约。
 
-The v0.2.0 MSI had no setup screens and no Start menu entry: it copied files
-to Program Files and added bin\\ to PATH, so to a new user it looked like
-nothing happened. The installer now shows the license, its progress and a
-last page that names the install folder; a Start menu entry starts the brain
-and asks for tasks through a cmd launcher (no new program); and Apps and
-features lists Freefall. The CI and release msi jobs install the built MSI,
-check all of that and remove it (check-msi.ps1). These tests read the files;
-the MSI is built and installed on Windows in CI.
+安装完成后，开始菜单的 Freefall 项直接启动图形客户端，CLI 和 Brain
+启动器随包安装。CI 的 check-msi.ps1 会在 Windows 安装并检查真实 MSI，
+随后卸载。本文件同时对构建脚本和包定义运行离线回归检查。
 """
 
 import os
@@ -39,18 +34,21 @@ def wxs() -> ET.Element:
 def test_the_package_keeps_its_identity():
     pkg = wxs().find(f"{W}Package")
     # The same upgrade code, so a new MSI upgrades the v0.2.0 one in place.
-    assert pkg.get("UpgradeCode") == "8CE23E8A-4ACA-422D-93C7-FC73103F1D20"
-    assert pkg.get("Scope") == "perMachine" and pkg.get("Name") == pkg.get("Manufacturer") == "Freefall"
+    assert pkg.get("UpgradeCode") == "$(var.UpgradeCode)" and pkg.get("Scope") == "$(var.InstallScope)"
+    assert '<?define UpgradeCode = "8CE23E8A-4ACA-422D-93C7-FC73103F1D20" ?>' in WXS_TEXT
+    assert '<?define InstallScope = "perMachine" ?>' in WXS_TEXT
+    assert '<?define InstallScope = "perUserOrMachine" ?>' in WXS_TEXT
+    assert pkg.get("Name") == pkg.get("Manufacturer") == "Freefall"
     assert pkg.find(f"{W}MajorUpgrade") is not None
 
 
-def test_a_start_menu_entry_runs_the_launcher():
+def test_a_start_menu_entry_runs_the_desktop_client():
     pkg = wxs().find(f"{W}Package")
     menu = [d for d in pkg.findall(f"{W}StandardDirectory") if d.get("Id") == "ProgramMenuFolder"]
     assert len(menu) == 1
     (comp,) = menu[0].findall(f"{W}Component")
     (link,) = comp.findall(f"{W}Shortcut")
-    assert link.get("Name") == "Freefall" and link.get("Target") == "[INSTALLFOLDER]freefall.cmd"
+    assert link.get("Name") == "Freefall" and link.get("Target") == "[INSTALLFOLDER]bin\\freefall-desktop.exe"
     assert link.get("WorkingDirectory") == "INSTALLFOLDER"
     key = comp.find(f"{W}RegistryValue")
     assert key.get("KeyPath") == "yes" and key.get("Root") == "HKCU"  # ICE43
@@ -170,7 +168,7 @@ def test_freefall_brain_cmd_works_by_name_from_path():
     envs = [e for e in wxs().iter(f"{W}Environment") if e.get("Name") == "PATH"]
     assert [e.get("Value") for e in envs] == ["[INSTALLFOLDER]bin"], "PATH gets bin\\ and nothing else"
     # The machine PATH, taken away on uninstall (public #1131).
-    assert envs[0].get("System") == "yes" and envs[0].get("Permanent") == "no"
+    assert envs[0].get("System") == "$(var.SystemPath)" and envs[0].get("Permanent") == "no"
     shim = (PKG / "bin" / "freefall-brain.cmd").read_text(encoding="utf-8")
     assert shim.isascii()
     code = [ln.strip() for ln in shim.splitlines() if ln.strip() and not ln.strip().lower().startswith("rem")]
@@ -189,8 +187,9 @@ def test_freefall_brain_cmd_works_by_name_from_path():
         "$env:Path = $OldPath",
         # Public #1131: bin\ is on the machine PATH and gone after uninstall;
         # by name, from a folder with no launcher, the installed copy answers.
-        "machine PATH is missing $BinDir",
-        "machine PATH still has $BinDir after uninstall",
+        "(Get-PathEntries $PathScope) -notcontains $BinDir",
+        "(Get-PathEntries $PathScope) -contains $BinDir",
+        "GetEnvironmentVariable('Path', 'Machine') -cne $MachinePath",
         "Push-Location -LiteralPath $env:TEMP",
         "Pop-Location",
         "$Want = Join-Path $BinDir $Name",
@@ -213,14 +212,14 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     assert '"%CLIENT%" --fake >nul 2>&1 && goto ready' in body
     probes = re.findall(r'"%CLIENT%"[^\n]*>nul', body)
     assert len(probes) == 2 and all("--fake" in p for p in probes), probes
-    # Says plainly, before anything, that the Windows preview does not act yet.
-    notice = START.index("It does not click or type yet.")
-    assert notice < START.index('"%CLIENT%"') and "plans each task and shows what it would do" in START
+    # 控制台入口先告知当前任务模式，引导需要 Drive 的用户打开图形客户端。
+    notice = START.index("Freefall CLI: Dry-run mode.")
+    assert notice < START.index('"%CLIENT%"') and "Start menu for Drive mode" in START
     assert 'start "Freefall brain" /min "%HERE%freefall-brain.cmd" --only-named-hosted' in body
     # A typed task stays text: delayed expansion, quotes dropped, one argument.
     assert "setlocal EnableDelayedExpansion" in body and 'set "TASK=!TASK:"=!"' in body
     assert '"!CLIENT!" --text "!TASK!"' in body
-    assert "--mode" not in body, "the Start menu entry runs in the client's default mode, dry-run"
+    assert "--mode" not in body, "控制台入口沿用客户端默认的 Dry-run 模式"
 
 
 _FAKE_CLIENT = r"""@echo off
@@ -323,7 +322,7 @@ def test_ci_and_release_install_check_and_remove_the_msi():
     for needle in (
         'DisplayName -ceq "Freefall"',
         "Start Menu\\Programs\\Freefall.lnk",
-        'Join-Path $InstallDir "freefall.cmd"',
+        'Join-Path $InstallDir "bin\\freefall-desktop.exe"',
         "/qn",
         "/l*v",
         "-notin @(0, 3010, 1641)",

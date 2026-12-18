@@ -494,6 +494,7 @@ class Session:
             # Speech-to-text runs on this Mac (whisper-local): the app says
             # "your voice stays on this Mac" only when its brain reports this.
             voice_local=voice_stays_local(self.cfg),
+            **({"screen_hosts": egress.screen_hosts(self.cfg)} if "screen.hosts" in self.capabilities else {}),
             **({"routines": True} if "routines" in self.capabilities else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
@@ -834,7 +835,13 @@ class Session:
                         self.resolve(current, r)
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
-                    self.resolve(d["confirm_id"], d["approved"] is True)
+                    stale = (
+                        d["approved"] is False
+                        and d.get("reason") == "stale_target"
+                        and self.platform == "windows"
+                        and "desktop.pause" in self.capabilities
+                    )
+                    self.resolve(d["confirm_id"], "stale_target" if stale else d["approved"] is True)
             case "computer.input.nack":
                 await self.stop()
                 if d.get("scope") == "escape":
@@ -921,8 +928,7 @@ class Session:
         )
 
     def describe_mcp(self, t):
-        """`describe` plus `outcome`, for MCP clients only (the app's
-        task.updated schema stays as it is): how a finished task ended.
+        """在 MCP 和协商了 task.outcome 的客户端中描述任务的结束方式。
         "needs_input" when its last run ended on a question to the user (a
         say line, public #1164): the caller should bring the question back,
         not read the task as done. "completed", "stopped", and None while it
@@ -952,7 +958,7 @@ class Session:
                 routine = t.id == completed and candidate is not None
                 if not routine and self._published_tasks.get(t.id) == version:
                     continue
-                data = self.describe(t)
+                data = self.describe_mcp(t) if "task.outcome" in self.capabilities else self.describe(t)
                 if routine and data["state"] == "done":
                     # Always sent, even when "done" already went out without it.
                     data["routine"] = candidate.payload()
@@ -1015,6 +1021,15 @@ class Session:
                 guide=guide,
                 platform=self.platform,
                 app_client=not self.local,
+                installed_app_open=(
+                    "open.installed" in self.capabilities and not self.target_app and self.mode in ("drive", "dry-run")
+                ),
+                installed_folder_open=(
+                    self.platform == "windows"
+                    and "open.folder" in self.capabilities
+                    and not self.target_app
+                    and self.mode in ("drive", "dry-run")
+                ),
                 background=self.mode == "background",
                 private_drive=self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),
                 # Drawing is a client feature: only a client that says it
@@ -1349,7 +1364,13 @@ class Session:
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
-                lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
+                lines = instant.plan(
+                    intent,
+                    frame.width,
+                    frame.height,
+                    self.pointer_px(frame),
+                    windows_folder=b.cfg.installed_folder_open,
+                )
                 await self.publish_tasks()
                 await b.raw(lines)
             failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]

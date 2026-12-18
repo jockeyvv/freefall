@@ -126,12 +126,14 @@ impl InputArbiter {
     }
 }
 
-/// What a client without UI answers to `confirm.request`.
+/// 客户端如何处理 Brain 的高风险操作确认。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConfirmPolicy {
     #[default]
     Deny,
     Approve,
+    /// 等待界面通过对应的确认 ID 返回答复。
+    Interactive,
 }
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?
